@@ -102,6 +102,6 @@ The same `static/` frontend also runs **100% client-side** when deployed to GitH
 
 ## License & Disclaimer
 
-Licensed under the **MIT License** — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+Licensed under the **MIT License** — see [`LICENSE`](LICENSE), [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and [`REFERENCES.md`](REFERENCES.md).
 
 > **Disclaimer:** This is a personal open-source project. The views, opinions, and code expressed in this repository are solely those of the author and do not represent the views, policies, or positions of their employer.
