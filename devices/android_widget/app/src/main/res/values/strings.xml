@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Z1 Monitor</string>
+    <string name="widget_name">Z1 Monitor (Single Row)</string>
+    <string name="widget_description">Shows Makera Z1 state, next tool-change time, and job completion time.</string>
+</resources>

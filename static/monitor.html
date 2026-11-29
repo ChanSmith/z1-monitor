@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Z1 Monitor" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0c0f14" id="metaThemeColor" />
+  <link rel="manifest" href="/api/monitor/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/api/monitor/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/api/monitor/icon-180.png" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23f59e0b'/%3E%3Ccircle cx='32' cy='32' r='19' fill='none' stroke='%23160d00' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%23160d00'/%3E%3C/svg%3E" />
+  <title>Makera Z1 Live Job &amp; Tool-Change Monitor</title>
+  <link rel="stylesheet" href="./monitor.css" />
+</head>
+<body>
+  <!-- Sticky Topbar -->
+  <header class="mon-topbar">
+    <div class="mon-brand-group">
+      <span class="mon-logo" aria-hidden="true">◎</span>
+      <div class="mon-brand-titles">
+        <div class="mon-brand-title">
+          <span>Z1 Job &amp; Tool Monitor</span>
+          <span class="badge-z1">MAKERA Z1</span>
+        </div>
+        <div class="mon-brand-sub">Live Job &amp; Tool-Change Monitor</div>
+      </div>
+    </div>
+
+    <div class="mon-status-pills">
+      <div class="status-pill conn-disconnected" id="connPill" title="Connection mode">
+        <span class="status-dot"></span>
+        <span id="connPillText">DISCONNECTED</span>
+      </div>
+      <div class="status-pill" id="statePill" title="Makera Z1 machine state">
+        <span id="statePillText">IDLE</span>
+      </div>
+    </div>
+
+    <div class="mon-topbar-actions">
+      <select class="poll-rate-select" id="pollRateSelect" aria-label="Status update interval" title="Status update cadence (default 3s)">
+        <option value="3000" selected>↻ 3s</option>
+        <option value="5000">↻ 5s</option>
+        <option value="10000">↻ 10s</option>
+        <option value="1500">↻ 1.5s</option>
+      </select>
+      <button type="button" class="btn btn-sm" id="btnSoundToggle" title="Toggle audible chime &amp; browser notification when Z1 pauses for a manual tool change">
+        🔔 Sound Alert: OFF
+      </button>
+      <button type="button" class="btn btn-sm" id="btnTestSound" title="Play a quick test of the tool-change chime">
+        ♪ Test
+      </button>
+      <button type="button" class="btn btn-sm" id="btnOpenCompanion" title="Phone PWA &amp; Xteink Pro 800×480 E-Ink setup + live 6-tab preview">
+        📱 Xteink / Phone
+      </button>
+      <button type="button" class="btn btn-sm" id="btnThemeToggle" title="Switch between Dark CNC Mode and High-Contrast 1-Bit E-Ink / Sunlight Mode">
+        ◐ E-Ink / Sunlight Mode
+      </button>
+    </div>
+  </header>
+
+  <main class="mon-container">
+    <!-- 1. HERO NEXT TOOL CHANGE COUNTDOWN CARD (Primary Focus) -->
+    <section class="hero-card" id="heroCard" aria-live="polite">
+      <!-- Pulsing Action Required Banner (shown when state === "Tool" or waiting_now === true) -->
+      <div class="hero-alert-banner" id="heroAlertBanner">
+        <span id="heroAlertText">🔧 TOOL CHANGE NOW — Insert T1</span>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-success" data-role="hero-btn-confirm-tool" hidden>
+            ✓ Confirm Tool Change
+          </button>
+          <button type="button" class="btn btn-success" id="btnHeroResumeDemo" hidden>
+            ✓ Simulate Tool Swapped (Resume)
+          </button>
+          <button type="button" class="btn btn-sm" id="btnMuteCurrentAlert">
+            🔕 Silence Chime
+          </button>
+        </div>
+      </div>
+
+      <!-- Active CNC SD File Unpaired Banner (1-click load directly from CNC) -->
+      <div class="sd-mismatch-banner" id="sdMismatchBanner" hidden>
+        <div class="sd-mismatch-info">
+          <span class="sd-mismatch-icon">📡</span>
+          <span id="sdMismatchText">Active CNC job on SD card is not loaded in the monitor timeline yet.</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-accent" id="btnLoadActiveSdJob">
+          ⬇ Load Active Job from CNC
+        </button>
+      </div>
+
+      <div class="hero-main-layout">
+        <!-- Left: Giant Glanceable Countdown -->
+        <div>
+          <div class="hero-eyebrow" id="heroEyebrow">NEXT TOOL CHANGE IN</div>
+          <div class="hero-countdown" id="heroCountdown">--:--</div>
+          <div class="hero-sub-status" id="heroSubStatus">
+            <span id="heroEtaClock">Connect to your Makera Z1 on Wi-Fi or load an .NC file below.</span>
+          </div>
+        </div>
+
+        <!-- Right: Upcoming / Active Tool Details -->
+        <div class="hero-tool-panel">
+          <div class="next-tool-badge-row">
+            <span class="tool-number-pill" id="heroToolBadge">T—</span>
+            <span class="remaining-swaps-pill" id="heroRemainingSwaps">0 tool changes left</span>
+          </div>
+          <div class="next-tool-name" id="heroToolName">No Active Timeline</div>
+          <div class="next-op-detail">
+            <div id="heroNextOpName">Connect to Makera Z1 to pull the active job from SD, or load a local .NC file.</div>
+            <div id="heroLineTarget" style="font-family:var(--font-mono); font-size:11.5px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Machine Telemetry Strip -->
+      <div class="telemetry-strip">
+        <div class="telem-item">
+          <div class="telem-label">Clamped Tool</div>
+          <div class="telem-value" id="telemActiveTool">—</div>
+        </div>
+        <div class="telem-item">
+          <div class="telem-label">Feed &amp; Override</div>
+          <div class="telem-value" id="telemFeed">— mm/min (100%)</div>
+        </div>
+        <div class="telem-item">
+          <div class="telem-label">Spindle Speed</div>
+          <div class="telem-value" id="telemSpindle">0 RPM</div>
+        </div>
+        <div class="telem-item">
+          <div class="telem-label">Work Pos (X / Y / Z)</div>
+          <div class="telem-value" id="telemWpos">0.00, 0.00, 0.00</div>
+        </div>
+        <div class="telem-item">
+          <div class="telem-label">G-Code Line / SD %</div>
+          <div class="telem-value" id="telemLines">Line 0 · 0%</div>
+        </div>
+        <div class="telem-item">
+          <div class="telem-label">Job Elapsed / Total ETA</div>
+          <div class="telem-value" id="telemJobTimes">00:00 / --:--</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. PROPORTIONAL MULTI-OPERATION & TOOL-CHANGE TIMELINE -->
+    <section class="mon-card">
+      <div class="section-header">
+        <h2 class="section-title">
+          <span>⏱ Multi-Operation &amp; Tool-Change Timeline</span>
+          <span class="feed-override-badge" id="timelineFeedBadge" title="All remaining operation &amp; tool-change ETAs dynamically scale with Feed Override %">
+            F 100%
+          </span>
+        </h2>
+        <div class="timeline-metrics">
+          <span>Overall: <strong id="timelineOverallPct">0.0%</strong></span>
+          <span>Elapsed: <strong id="timelineElapsed">00:00</strong></span>
+          <span>Remaining: <strong id="timelineRemaining">--:--</strong></span>
+        </div>
+      </div>
+
+      <!-- Segmented Horizontal Bar with Tool-Change Pins & Live Playhead -->
+      <div class="timeline-stage" id="timelineStage">
+        <div class="timeline-milestones" id="timelineMilestones"></div>
+        <div class="timeline-track" id="timelineTrack" title="Proportional operation timeline">
+          <div class="timeline-seg" style="width:100%; justify-content:center;">
+            <span class="timeline-seg-label">No job timeline loaded yet — connect to Makera Z1 or load an .NC file below</span>
+          </div>
+        </div>
+        <div class="timeline-playhead" id="timelinePlayhead" style="left:0%;"></div>
+      </div>
+
+      <!-- Ordered Operation Cards -->
+      <div class="segments-list" id="segmentsList"></div>
+    </section>
+
+    <!-- 2a. LIVE CNC MACHINE CONTROL & JOG / MOVEMENT PANEL -->
+    <section class="mon-card ctrl-card" data-role="ctrl-card">
+      <div class="ctrl-header">
+        <div class="ctrl-title-group">
+          <h2 class="section-title">🎛 Machine Control</h2>
+          <span class="ctrl-status-pill ctrl-status-idle" data-role="ctrl-status-pill">Ready</span>
+        </div>
+        <div class="ctrl-header-actions">
+          <div class="ctrl-mode-tabs" role="tablist" aria-label="Machine control mode">
+            <button type="button" class="ctrl-mode-tab active" data-role="ctrl-tab-job" role="tab" aria-selected="true">
+              Job Control
+            </button>
+            <button type="button" class="ctrl-mode-tab" data-role="ctrl-tab-jog" role="tab" aria-selected="false">
+              Jog / Move
+            </button>
+          </div>
+          <button type="button" class="btn btn-sm" data-role="ctrl-btn-collapse" aria-expanded="true" title="Collapse or expand machine controls">
+            ▾ Hide
+          </button>
+        </div>
+      </div>
+
+      <div class="ctrl-body" data-role="ctrl-body">
+        <!-- Shared RGB Work Coordinates & Live Motion Readout -->
+        <div class="ctrl-dro-strip">
+          <button type="button" class="ctrl-dro-pill ctrl-axis-x" data-role="ctrl-dro-x" title="Click to enter an X Goto or Move-By distance">
+            <span class="ctrl-dro-axis">X</span>
+            <span class="ctrl-dro-val" data-role="ctrl-dro-x-val">+0.00</span>
+            <span class="ctrl-dro-unit">mm</span>
+          </button>
+          <button type="button" class="ctrl-dro-pill ctrl-axis-y" data-role="ctrl-dro-y" title="Click to enter a Y Goto or Move-By distance">
+            <span class="ctrl-dro-axis">Y</span>
+            <span class="ctrl-dro-val" data-role="ctrl-dro-y-val">+0.00</span>
+            <span class="ctrl-dro-unit">mm</span>
+          </button>
+          <button type="button" class="ctrl-dro-pill ctrl-axis-z" data-role="ctrl-dro-z" title="Click to enter a Z Goto or Move-By distance">
+            <span class="ctrl-dro-axis">Z</span>
+            <span class="ctrl-dro-val" data-role="ctrl-dro-z-val">+0.00</span>
+            <span class="ctrl-dro-unit">mm</span>
+          </button>
+          <div class="ctrl-motion-readout" data-role="ctrl-motion-readout">
+            <span class="ctrl-motion-item">Feed <strong data-role="ctrl-live-feed">0 mm/min</strong></span>
+            <span class="ctrl-motion-item">Spindle <strong data-role="ctrl-live-rpm">0 RPM</strong></span>
+          </div>
+        </div>
+
+        <!-- MODE 1: JOB CONTROL -->
+        <div class="ctrl-job-panel" data-role="ctrl-job-panel">
+          <button type="button" class="ctrl-btn ctrl-btn-confirm-tool" data-role="ctrl-btn-confirm-tool" hidden>
+            <span class="ctrl-btn-main">✓ CONFIRM TOOL CHANGE</span>
+            <span class="ctrl-btn-sub">Tool inserted &amp; tightened — continue probing and cutting</span>
+          </button>
+
+          <div class="ctrl-primary-row">
+            <button type="button" class="ctrl-btn ctrl-btn-hold" data-role="ctrl-btn-hold-resume">
+              <span class="ctrl-btn-main" data-role="ctrl-hold-label">⏸ HOLD</span>
+              <span class="ctrl-btn-sub" data-role="ctrl-hold-sub">Pause Feed</span>
+            </button>
+
+            <button type="button" class="ctrl-btn ctrl-btn-abort" data-role="ctrl-btn-abort">
+              <span class="ctrl-abort-fill" data-role="ctrl-abort-fill"></span>
+              <span class="ctrl-btn-main" data-role="ctrl-abort-label">⏹ ABORT</span>
+              <span class="ctrl-btn-sub" data-role="ctrl-abort-sub">Tap 2× to Stop</span>
+            </button>
+
+            <button type="button" class="ctrl-btn ctrl-btn-unlock" data-role="ctrl-btn-unlock-job">
+              <span class="ctrl-btn-main">🔓 UNLOCK</span>
+              <span class="ctrl-btn-sub">Clear Alarm</span>
+            </button>
+
+            <button type="button" class="ctrl-btn ctrl-btn-jog-switch" data-role="ctrl-btn-to-jog">
+              <span class="ctrl-btn-main">🕹 JOG / MOVE</span>
+              <span class="ctrl-btn-sub">Manual Axes</span>
+            </button>
+          </div>
+
+          <div class="ctrl-overrides-grid">
+            <div class="ctrl-override-card">
+              <div class="ctrl-override-head">
+                <span class="ctrl-override-title">Feed Override</span>
+                <span class="ctrl-override-val" data-role="ctrl-feed-ov-val">100%</span>
+              </div>
+              <div class="ctrl-override-btns">
+                <button type="button" class="ctrl-ov-btn" data-role="ctrl-feed-down">−10%</button>
+                <button type="button" class="ctrl-ov-btn ctrl-ov-reset" data-role="ctrl-feed-reset">Reset 100%</button>
+                <button type="button" class="ctrl-ov-btn" data-role="ctrl-feed-up">+10%</button>
+              </div>
+            </div>
+
+            <div class="ctrl-override-card">
+              <div class="ctrl-override-head">
+                <span class="ctrl-override-title">Spindle Speed Override</span>
+                <span class="ctrl-override-val" data-role="ctrl-spindle-ov-val">100%</span>
+              </div>
+              <div class="ctrl-override-btns">
+                <button type="button" class="ctrl-ov-btn" data-role="ctrl-spindle-down">−10%</button>
+                <button type="button" class="ctrl-ov-btn ctrl-ov-reset" data-role="ctrl-spindle-reset">Reset 100%</button>
+                <button type="button" class="ctrl-ov-btn" data-role="ctrl-spindle-up">+10%</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ctrl-footer-bar">
+            <button type="button" class="btn btn-sm" data-role="ctrl-btn-abort-mode" title="Switch Abort safety guard between 2-tap confirm and 1.5s press-and-hold">
+              🛡 Abort Guard: 2× Tap
+            </button>
+            <span class="ctrl-footer-hint">Click any X / Y / Z coordinate above to jump straight to Goto / Move-By.</span>
+          </div>
+        </div>
+
+        <!-- MODE 2: JOG / MOVEMENT CONTROL -->
+        <div class="ctrl-jog-panel" data-role="ctrl-jog-panel" hidden>
+          <div class="ctrl-jog-toolbar">
+            <div class="ctrl-jog-toolbar-left">
+              <button type="button" class="btn btn-sm" data-role="ctrl-btn-to-job">← Job Control</button>
+              <button type="button" class="btn btn-sm ctrl-unlock-inline" data-role="ctrl-btn-unlock-jog">🔓 Unlock</button>
+              <button type="button" class="btn btn-sm" data-role="ctrl-btn-open-goto">🎯 Goto / Move-By</button>
+            </div>
+            <div class="ctrl-step-group" role="group" aria-label="Step increment size">
+              <span class="ctrl-step-lbl">Step:</span>
+              <button type="button" class="ctrl-step-btn" data-role="ctrl-step-01" data-jog-step="0.1">0.1 mm</button>
+              <button type="button" class="ctrl-step-btn active" data-role="ctrl-step-1" data-jog-step="1">1 mm</button>
+              <button type="button" class="ctrl-step-btn" data-role="ctrl-step-10" data-jog-step="10">10 mm</button>
+            </div>
+          </div>
+
+          <!-- Inline Goto / Move-By Drawer -->
+          <div class="ctrl-goto-drawer" data-role="ctrl-goto-drawer" hidden>
+            <div class="ctrl-goto-row">
+              <div class="ctrl-goto-axes" role="group" aria-label="Target axis">
+                <button type="button" class="ctrl-goto-axis-btn ctrl-axis-x active" data-goto-axis="X">X</button>
+                <button type="button" class="ctrl-goto-axis-btn ctrl-axis-y" data-goto-axis="Y">Y</button>
+                <button type="button" class="ctrl-goto-axis-btn ctrl-axis-z" data-goto-axis="Z">Z</button>
+              </div>
+              <div class="ctrl-goto-modes" role="group" aria-label="Absolute or relative move">
+                <button type="button" class="ctrl-goto-mode-btn active" data-goto-mode="abs">ABS (Goto)</button>
+                <button type="button" class="ctrl-goto-mode-btn" data-goto-mode="rel">REL (Move By)</button>
+              </div>
+              <div class="ctrl-goto-input-wrap">
+                <input type="number" step="any" class="ctrl-goto-input" data-role="ctrl-goto-input" placeholder="0.00" aria-label="Target position or distance in millimeters" />
+                <span class="ctrl-goto-mm">mm</span>
+              </div>
+              <button type="button" class="btn btn-sm" data-role="ctrl-goto-zero" title="Set input to 0.0">0.0</button>
+              <button type="button" class="btn btn-sm btn-primary" data-role="ctrl-goto-go">GO</button>
+              <button type="button" class="btn btn-sm" data-role="ctrl-goto-close">✕</button>
+            </div>
+            <div class="ctrl-goto-hint" data-role="ctrl-goto-hint">Move X to absolute work coordinate (mm).</div>
+          </div>
+
+          <!-- Interactive XY Pad (3-Zone Joystick + Embedded Step Buttons) & Vertical Z Lever -->
+          <div class="ctrl-jog-deck">
+            <div class="ctrl-xy-cluster">
+              <button type="button" class="ctrl-step-dir ctrl-dir-ym" data-role="ctrl-step-ym" title="Jog Y negative (toward back of machine)">
+                <strong>Y− ▲</strong>
+                <span data-role="ctrl-dir-ym-sub">−1 mm · Back</span>
+              </button>
+
+              <div class="ctrl-xy-middle">
+                <button type="button" class="ctrl-step-dir ctrl-dir-xm" data-role="ctrl-step-xm" title="Jog X negative (left)">
+                  <strong>◄ X−</strong>
+                  <span data-role="ctrl-dir-xm-sub">−1 mm</span>
+                </button>
+
+                <div class="ctrl-xy-pad" data-role="ctrl-xy-pad" aria-label="3-zone XY speed joystick. Drag up for Y minus, down for Y plus, left for X minus, right for X plus.">
+                  <div class="ctrl-xy-ring ctrl-xy-ring-fast"></div>
+                  <div class="ctrl-xy-ring ctrl-xy-ring-med"></div>
+                  <div class="ctrl-xy-ring ctrl-xy-ring-slow"></div>
+                  <div class="ctrl-xy-cross-h"></div>
+                  <div class="ctrl-xy-cross-v"></div>
+                  <span class="ctrl-xy-tag ctrl-xy-tag-top">−Y</span>
+                  <span class="ctrl-xy-tag ctrl-xy-tag-bot">+Y</span>
+                  <span class="ctrl-xy-tag ctrl-xy-tag-left">−X</span>
+                  <span class="ctrl-xy-tag ctrl-xy-tag-right">+X</span>
+                  <span class="ctrl-xy-zone-lbl ctrl-zone-s">S</span>
+                  <span class="ctrl-xy-zone-lbl ctrl-zone-m">M</span>
+                  <span class="ctrl-xy-zone-lbl ctrl-zone-f">F</span>
+                  <div class="ctrl-xy-puck" data-role="ctrl-xy-puck"></div>
+                  <div class="ctrl-xy-readout" data-role="ctrl-xy-readout">XY Drag</div>
+                </div>
+
+                <button type="button" class="ctrl-step-dir ctrl-dir-xp" data-role="ctrl-step-xp" title="Jog X positive (right)">
+                  <strong>X+ ►</strong>
+                  <span data-role="ctrl-dir-xp-sub">+1 mm</span>
+                </button>
+              </div>
+
+              <button type="button" class="ctrl-step-dir ctrl-dir-yp" data-role="ctrl-step-yp" title="Jog Y positive (toward front of machine)">
+                <strong>Y+ ▼</strong>
+                <span data-role="ctrl-dir-yp-sub">+1 mm · Front</span>
+              </button>
+            </div>
+
+            <div class="ctrl-z-cluster">
+              <button type="button" class="ctrl-step-dir ctrl-dir-zp" data-role="ctrl-step-zp" title="Jog Z up">
+                <strong>Z+ ▲</strong>
+                <span data-role="ctrl-dir-zp-sub">+1 mm</span>
+              </button>
+
+              <div class="ctrl-z-lever" data-role="ctrl-z-lever" aria-label="3-zone Z axis speed lever. Drag up for Z plus, down for Z minus.">
+                <div class="ctrl-z-band ctrl-z-band-fast-top"><span>F</span></div>
+                <div class="ctrl-z-band ctrl-z-band-med-top"><span>M</span></div>
+                <div class="ctrl-z-band ctrl-z-band-slow-top"><span>S</span></div>
+                <div class="ctrl-z-center-line"></div>
+                <div class="ctrl-z-band ctrl-z-band-slow-bot"><span>S</span></div>
+                <div class="ctrl-z-band ctrl-z-band-med-bot"><span>M</span></div>
+                <div class="ctrl-z-band ctrl-z-band-fast-bot"><span>F</span></div>
+                <div class="ctrl-z-handle" data-role="ctrl-z-handle">Z</div>
+              </div>
+
+              <button type="button" class="ctrl-step-dir ctrl-dir-zm" data-role="ctrl-step-zm" title="Jog Z down">
+                <strong>Z− ▼</strong>
+                <span data-role="ctrl-dir-zm-sub">−1 mm</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ctrl-toast" data-role="ctrl-toast" hidden></div>
+      </div>
+    </section>
+
+    <!-- 2b. OPTIONAL COLLAPSIBLE ENCLOSURE CAMERA (OFF BY DEFAULT) -->
+    <section class="mon-card cam-card" data-role="cam-card">
+      <div class="cam-header">
+        <div class="cam-title-group">
+          <h2 class="section-title">📷 Enclosure Camera</h2>
+          <span class="cam-status-pill cam-status-off" data-role="cam-status-pill">Off</span>
+        </div>
+        <div class="cam-actions">
+          <div class="cam-inline-controls" data-role="cam-controls" hidden>
+            <button type="button" class="btn btn-sm" data-role="cam-btn-enhance" aria-pressed="false" title="Toggle anti-glare contrast enhancement for reflective metal workpieces">
+              ☀ Anti-Glare: OFF
+            </button>
+            <button type="button" class="btn btn-sm" data-role="cam-btn-zoom" aria-pressed="false" title="Switch between full 1× enclosure view and 2× workpiece close-up">
+              🔍 Zoom: 1×
+            </button>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" data-role="cam-btn-toggle" aria-expanded="false">
+            ▶ Show Camera
+          </button>
+        </div>
+      </div>
+
+      <div class="cam-body" data-role="cam-body" hidden>
+        <div class="cam-stage">
+          <img class="cam-stream-img" data-role="cam-stream-img" alt="Makera Z1 live enclosure camera feed" hidden />
+          <div class="cam-overlay" data-role="cam-overlay">
+            <span class="cam-overlay-text" data-role="cam-overlay-text">Connecting…</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. MAKERA Z1 CONNECTION + CNC / LOCAL .NC JOB LOADER -->
+    <section class="conn-job-grid">
+      <!-- Left Stack: Live Makera Z1 LAN Connection + Mobile/Xteink Companion -->
+      <div class="left-stack">
+        <div class="mon-card conn-card">
+          <div class="section-header" style="margin-bottom:10px;">
+            <h2 class="section-title">📡 Makera Z1 Wi-Fi Connection</h2>
+            <span id="connDetailText" style="font-size:11.5px; font-family:var(--font-mono); color:var(--text-muted);">Not connected</span>
+          </div>
+
+          <div class="conn-box">
+            <div class="conn-row">
+              <select id="discoveredSelect" class="conn-discovered-select" aria-label="Discovered Makera Z1 machines on LAN">
+                <option value="">Listening on UDP :3333 for Makera Z1…</option>
+              </select>
+            </div>
+
+            <div class="conn-row">
+              <input type="text" id="inputHost" class="conn-host-input" placeholder="Z1 IP (e.g. 192.168.1.88)" aria-label="Makera Z1 IP address" />
+              <input type="number" id="inputPort" class="conn-port-input" value="2222" min="1" max="65535" aria-label="Makera Z1 TCP port" />
+              <button type="button" class="btn btn-primary" id="btnConnect">Connect Z1</button>
+              <button type="button" class="btn btn-danger" id="btnDisconnect" disabled>Disconnect</button>
+            </div>
+
+            <div class="error-banner" id="connErrorBanner" hidden></div>
+
+            <!-- Client-Side Standalone / USB WebSerial & Optional Local Server Bridge -->
+            <div class="standalone-conn-box" data-role="standalone-conn-box">
+              <div class="standalone-conn-head">
+                <span class="standalone-mode-badge" data-role="standalone-mode-badge">Server Mode</span>
+                <span class="standalone-conn-hint" data-role="standalone-conn-hint">Connected to local z1-monitor server (Wi-Fi TCP :2222)</span>
+              </div>
+              <div class="conn-row">
+                <button type="button" class="btn btn-sm btn-primary" data-role="btn-usb-connect" title="Connect directly to a Makera Z1 over USB using WebSerial (Desktop Chrome / Edge / Brave — no server required)">
+                  🔌 Connect Z1 via USB
+                </button>
+                <button type="button" class="btn btn-sm btn-danger" data-role="btn-usb-disconnect" hidden>
+                  Disconnect USB
+                </button>
+                <button type="button" class="btn btn-sm" data-role="btn-toggle-server-url" title="Point this static page at your own local z1-monitor server (http://localhost:8421 or https://...:8443)">
+                  🌐 Server URL
+                </button>
+              </div>
+              <div class="standalone-server-form" data-role="standalone-server-form" hidden>
+                <div class="conn-row">
+                  <input type="url" class="conn-host-input" data-role="input-custom-server-url" placeholder="http://localhost:8421 or https://host:8443" aria-label="Optional local z1-monitor server URL" />
+                  <input type="password" class="conn-port-input" style="min-width:110px;" data-role="input-custom-server-token" placeholder="Token (opt)" aria-label="Optional remote Bearer token" />
+                </div>
+                <div class="conn-row">
+                  <button type="button" class="btn btn-sm btn-primary" data-role="btn-connect-custom-server">Connect Server</button>
+                  <button type="button" class="btn btn-sm" data-role="btn-use-standalone">Use Standalone Browser Mode</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Xteink Pro 800x480 & Mobile Companion Quick Card -->
+        <div class="mon-card companion-quick-card">
+          <div>
+            <div class="section-header" style="margin-bottom:6px;">
+              <h2 class="section-title">📟 Phone PWA &amp; Xteink Pro Companion</h2>
+            </div>
+            <p style="margin:0; font-size:12.5px; color:var(--text-muted);">
+              View your live countdown, ordered tool sheet, operations, and coin preview on your phone or an <strong>Xteink Pro (800×480 E-Ink touchscreen)</strong>.
+            </p>
+            <div style="margin-top:8px; font-size:12px; font-family:var(--font-mono); word-break:break-all; color:var(--text-sub);" id="quickLanUrlBox">
+              LAN URL: <span id="quickLanUrlText">…</span>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="btnOpenCompanionCard" style="flex:1;">
+              🖼 Preview 6-Tab E-Ink &amp; Setup Guide
+            </button>
+          </div>
+
+          <details class="demo-sim-drawer" data-role="remote-keys-drawer" style="margin-top:10px;">
+            <summary>🔑 Remote TLS &amp; Paired Device Keys</summary>
+            <div style="margin-top:8px; font-size:12px; color:var(--text-muted);">
+              <div data-role="remote-tls-meta" style="font-family:var(--font-mono); word-break:break-all; margin-bottom:6px;">
+                Loading TLS info…
+              </div>
+              <div style="display:flex; justify-content:flex-end; margin-bottom:6px;">
+                <button type="button" class="btn btn-sm" data-role="btn-refresh-keys">↻ Refresh Keys</button>
+              </div>
+              <div data-role="remote-keys-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- Right Column: CNC / Local .NC Job Loader & SD File Browser -->
+      <div class="mon-card job-loader-card">
+        <div class="section-header">
+          <h2 class="section-title">📂 Active .NC Job &amp; CNC File Loader</h2>
+          <div class="job-loader-toolbar">
+            <select id="jobSelect" aria-label="Select loaded .NC job" style="max-width:230px;">
+              <option value="">Loaded .NC Jobs…</option>
+            </select>
+            <button type="button" class="btn btn-sm" id="btnDownloadLocalNc" disabled title="Save the currently loaded .NC file to this device">
+              ⬇ Save .NC
+            </button>
+            <button type="button" class="btn btn-sm" id="btnBrowseCncFiles" disabled title="Connect to Makera Z1 to browse /sd/gcodes/ files">
+              📡 Browse CNC Files
+            </button>
+            <button type="button" class="btn btn-sm btn-accent" data-role="btn-open-z1-upload" title="Upload an unmodified .nc file to /sd/gcodes/ (MD5 skip) and optionally start it with Auto-Blow &amp; Auto Z-Probe">
+              🚀 Upload &amp; Start
+            </button>
+            <input type="file" id="ncFileInput" accept=".nc,.gcode,.ngc,.tap,.cnc,.txt" hidden />
+            <button type="button" class="btn btn-sm btn-primary" id="btnBrowseNc">⬆ Load .NC File</button>
+          </div>
+        </div>
+
+        <!-- Direct Upload & Start on Makera Z1 Drawer (Server API or USB WebSerial) -->
+        <div class="z1-upload-panel" data-role="z1-upload-panel" hidden>
+          <div class="cnc-files-head">
+            <div class="cnc-files-title-group">
+              <strong>🚀 Direct Upload &amp; Start on Makera Z1</strong>
+              <span class="cnc-files-status" data-role="z1-upload-target">Uses loaded .NC file or choose one below</span>
+            </div>
+            <button type="button" class="btn btn-sm" data-role="btn-close-z1-upload">✕ Close</button>
+          </div>
+          <div class="z1-upload-grid">
+            <label class="z1-upload-field">
+              <span>Optional .NC File Override</span>
+              <input type="file" accept=".nc,.gcode,.ngc,.tap,.cnc,.txt" data-role="z1-upload-file-input" />
+            </label>
+            <label class="z1-upload-check">
+              <input type="checkbox" data-role="z1-upload-auto-blow" checked />
+              <span>Enable Auto-Blow</span>
+            </label>
+            <label class="z1-upload-field z1-upload-num">
+              <span>Blow Power % (opt)</span>
+              <input type="number" min="0" max="100" step="1" placeholder="default" data-role="z1-upload-blow-power" />
+            </label>
+            <label class="z1-upload-check">
+              <input type="checkbox" data-role="z1-upload-auto-zprobe" checked />
+              <span>Pre-Job Auto Z-Probe</span>
+            </label>
+          </div>
+          <div class="z1-upload-probe-row" data-role="z1-upload-probe-row">
+            <label class="z1-upload-field z1-upload-num">
+              <span>X min (mm)</span>
+              <input type="number" step="any" value="0" data-role="z1-upload-xmin" />
+            </label>
+            <label class="z1-upload-field z1-upload-num">
+              <span>Y min (mm)</span>
+              <input type="number" step="any" value="0" data-role="z1-upload-ymin" />
+            </label>
+            <label class="z1-upload-field z1-upload-num">
+              <span>Probe Offset X</span>
+              <input type="number" step="any" value="0" data-role="z1-upload-ox" />
+            </label>
+            <label class="z1-upload-field z1-upload-num">
+              <span>Probe Offset Y</span>
+              <input type="number" step="any" value="0" data-role="z1-upload-oy" />
+            </label>
+          </div>
+          <div class="z1-upload-actions">
+            <button type="button" class="btn btn-sm" data-role="btn-z1-upload-only">⬆ Upload Only (MD5 Skip)</button>
+            <button type="button" class="btn btn-sm btn-success" data-role="btn-z1-upload-start">▶ Upload &amp; Start Job</button>
+          </div>
+          <div class="z1-upload-status" data-role="z1-upload-status" hidden></div>
+        </div>
+
+        <!-- CNC /sd/gcodes/ File Picker Drawer -->
+        <div class="cnc-files-panel" id="cncFilesPanel" hidden>
+          <div class="cnc-files-head">
+            <div class="cnc-files-title-group">
+              <strong>CNC SD Card (<code>/sd/gcodes/</code>)</strong>
+              <span id="cncFilesStatus" class="cnc-files-status">Ready</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" class="btn btn-sm" id="btnRefreshCncFiles">↻ Refresh</button>
+              <button type="button" class="btn btn-sm" id="btnCloseCncFiles">✕ Close</button>
+            </div>
+          </div>
+          <div class="cnc-files-list" id="cncFilesList"></div>
+        </div>
+
+        <div class="loader-layout">
+          <div class="thumb-frame" id="jobThumbnailWrap">
+            <img id="jobThumbnailImg" alt="Embedded .NC toolpath preview" hidden />
+            <div class="thumb-placeholder" id="jobThumbnailPlaceholder">
+              No embedded<br /><code>thumbnail</code><br />in current job
+            </div>
+          </div>
+
+          <div class="dropzone" id="ncDropZone">
+            <div>
+              <strong style="font-size:14px;" id="loadedJobTitle">No .NC file loaded</strong>
+              <p style="margin:4px 0 0; font-size:12px; color:var(--text-muted);" id="loadedJobDesc">
+                Load directly from your Makera Z1 with <strong>Browse CNC Files</strong>, or drag &amp; drop any <strong>CoinCAM</strong> / <strong>Makera Studio</strong> <code>.nc</code> file here for exact per-line tool-change countdowns.
+              </p>
+            </div>
+            <div class="job-meta-pills" id="jobMetaPills">
+              <span class="meta-chip">Drop .nc / .gcode anywhere in this box</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. DISCREET COLLAPSED OFFLINE DEMO SIMULATOR DRAWER -->
+    <details class="demo-drawer" id="demoSimDrawer">
+      <summary class="demo-drawer-summary">
+        <span class="demo-drawer-title">🎛 Offline Demo Simulator (Test UI Without CNC)</span>
+        <span id="demoStatusBadge" class="demo-drawer-badge">Standby</span>
+      </summary>
+      <div class="demo-drawer-body">
+        <div class="demo-primary-actions">
+          <button type="button" class="btn btn-accent btn-sm" id="btnStartDemo">▶ Start Demo Job</button>
+          <button type="button" class="btn btn-sm" id="btnPauseDemo" disabled>⏸ Pause</button>
+          <button type="button" class="btn btn-sm" id="btnDemoJumpTool" disabled title="Fast-forward right up to the next manual tool change">⏭ Jump to Next Tool Change</button>
+          <button type="button" class="btn btn-success btn-sm" id="btnDemoResumeTool" disabled title="Simulate completing manual tool swap &amp; probing on Z1">✓ Simulate Tool Swapped (Resume)</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnStopDemo" disabled>⏹ Stop</button>
+        </div>
+
+        <div class="demo-live-controls" id="demoLiveControls">
+          <div class="slider-row">
+            <label for="demoOverrideSlider">Feed Override %</label>
+            <input type="range" id="demoOverrideSlider" min="10" max="250" step="5" value="100" />
+            <span class="mono-val" id="demoOverrideVal">100%</span>
+          </div>
+          <div class="preset-chips" id="demoSpeedGroup" aria-label="Feed override &amp; playback speed presets">
+            <span style="font-size:11px; color:var(--text-muted); margin-right:2px;">Override:</span>
+            <button type="button" class="chip-btn" data-override="50">50%</button>
+            <button type="button" class="chip-btn active" data-override="100">100%</button>
+            <button type="button" class="chip-btn" data-override="150">150%</button>
+            <button type="button" class="chip-btn" data-override="250">250%</button>
+            <span style="font-size:11px; color:var(--text-muted); margin-left:8px; margin-right:2px;">Sim Warp:</span>
+            <button type="button" class="chip-btn" data-warp="1">1×</button>
+            <button type="button" class="chip-btn" data-warp="5">5×</button>
+            <button type="button" class="chip-btn" data-warp="15">15×</button>
+            <button type="button" class="chip-btn" data-warp="45">45×</button>
+          </div>
+          <div class="slider-row">
+            <label for="demoSeekSlider">Scrub Timeline</label>
+            <input type="range" id="demoSeekSlider" min="0" max="100" step="0.5" value="0" />
+            <span class="mono-val" id="demoSeekVal">0.0%</span>
+          </div>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <!-- XTEINK PRO & PHONE COMPANION MODAL -->
+  <div class="modal-backdrop" id="companionModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="companionModalTitle">
+      <div class="section-header">
+        <h2 class="section-title" id="companionModalTitle" style="font-size:15px;">
+          📱 Phone Home-Screen App &amp; Xteink Pro (800×480 E-Ink) Companion
+        </h2>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <a href="/api/monitor/crosspoint/plugin.zip" download="z1-monitor-crosspoint-plugin.zip" class="btn btn-sm btn-accent" id="linkDownloadCrosspointPlugin" title="Download pre-configured z1-monitor CrossPoint SD plugin (.zip)">
+            ⬇ Download z1-monitor Plugin (.zip)
+          </a>
+          <button type="button" class="btn btn-sm" id="btnEinkTogglePos" hidden title="Toggle live XY crosshair overlay on Preview tab">
+            ⊕ XY Crosshair: OFF
+          </button>
+          <button type="button" class="btn btn-sm" id="btnEinkSleepFmt" hidden title="Toggle 12-hour or 24-hour wall-clock format on Sleep Screen preview">
+            🕒 Clock: 12h
+          </button>
+          <button type="button" class="btn btn-sm" id="btnRefreshEink">↻ Refresh E-Ink</button>
+          <a href="/api/monitor/eink.png" download="z1_monitor_eink_800x480.png" class="btn btn-sm" id="linkDownloadEink">⬇ PNG</a>
+          <button type="button" class="btn btn-sm btn-danger" id="btnCloseCompanion">✕ Close</button>
+        </div>
+      </div>
+
+      <!-- Xteink Pro 6-Tab Touchscreen + CrossPoint Sleep Screen Switcher -->
+      <div class="eink-view-bar">
+        <span class="eink-view-bar-label">E-Ink Screen Preview:</span>
+        <div class="eink-view-switcher" id="einkViewTabs" role="tablist" aria-label="Xteink Pro 6-tab and CrossPoint sleep screen views">
+          <button type="button" class="eink-view-pill active" data-eink-view="overview" id="btnEinkViewOverview" role="tab" aria-selected="true">
+            Overview
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="clock" id="btnEinkViewClock" role="tab" aria-selected="false">
+            Clock
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="tools" id="btnEinkViewTools" role="tab" aria-selected="false">
+            Tools
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="ops" id="btnEinkViewOps" role="tab" aria-selected="false">
+            Operations
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="preview" id="btnEinkViewPreview" role="tab" aria-selected="false">
+            Preview
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="camera" role="tab" aria-selected="false">
+            Camera
+          </button>
+          <button type="button" class="eink-view-pill" data-eink-view="control" id="btnEinkViewControl" role="tab" aria-selected="false">
+            Control
+          </button>
+          <button type="button" class="eink-view-pill eink-view-pill-sleep" data-eink-view="sleep" id="btnEinkViewSleep" role="tab" aria-selected="false" title="Static CrossPoint sleep.enter wall-clock snapshot (/api/monitor/sleep.png)">
+            Sleep Screen
+          </button>
+        </div>
+      </div>
+
+      <div class="eink-preview-box">
+        <img id="einkPreviewImg" alt="Live 800x480 1-bit monochrome e-ink preview" />
+        <div style="font-size:11.5px; color:#1f2937; font-weight:600;">
+          Live <code>800×480</code> 1-bit monochrome framebuffer (<code id="einkActiveEndpointLabel">/api/monitor/eink.png?view=overview</code> · <span id="einkBufferMetaText">48,000-byte raw <code>SSD1677</code> buffer at <code>/api/monitor/eink.bin</code></span>)
+        </div>
+      </div>
+
+      <!-- Copyable LAN Endpoints -->
+      <div class="url-copy-list">
+        <div class="url-copy-row">
+          <strong>📱 Phone / Tablet Web App</strong>
+          <code id="urlWebApp">/monitor</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlWebApp">Copy</button>
+        </div>
+        <div class="url-copy-row">
+          <strong>🌙 CrossPoint Sleep BMP</strong>
+          <code id="urlSleepBmp">/api/monitor/sleep.bmp?orient=landscape&amp;fmt=12h</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlSleepBmp">Copy</button>
+        </div>
+        <div class="url-copy-row">
+          <strong>🧩 CrossPoint Plugin Hub Repo</strong>
+          <code id="urlCrosspointHubCatalog">/api/monitor/crosspoint/hub/catalog.json</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlCrosspointHubCatalog">Copy</button>
+        </div>
+        <div class="url-copy-row">
+          <strong>📖 CrossPoint Job Feed (SD)</strong>
+          <code id="urlCrosspointCatalog">/api/monitor/crosspoint/catalog.json</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlCrosspointCatalog">Copy</button>
+        </div>
+        <div class="url-copy-row">
+          <strong>⚡ Compact JSON (&lt;1 KB)</strong>
+          <code id="urlSummaryJson">/api/monitor/summary</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlSummaryJson">Copy</button>
+        </div>
+        <div class="url-copy-row">
+          <strong>🖥 Raw 1-Bit SSD1677 Bin</strong>
+          <code id="urlEinkBin">/api/monitor/eink.bin</code>
+          <button type="button" class="btn btn-sm" data-copy-target="urlEinkBin">Copy</button>
+        </div>
+      </div>
+
+      <!-- Three Setup Guides -->
+      <div class="guide-cols">
+        <div class="guide-card">
+          <h4>1. Phone Home-Screen App</h4>
+          <ol>
+            <li>Connect phone to the same Wi-Fi LAN and open the <strong>Phone Web App URL</strong> above.</li>
+            <li><strong>Android Chrome:</strong> Tap <strong>⋮ (top-right menu)</strong> → <strong>Add to Home screen</strong> → <strong>Install</strong> or <strong>Create shortcut</strong> <em>(over plain LAN <code>http://</code>, Chrome offers <strong>Create shortcut</strong>; for full standalone <strong>Install app</strong> PWA mode, use HTTPS such as Tailscale Serve or add <code>http://&lt;pc-ip&gt;:8421</code> in <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>)</em>.</li>
+            <li><strong>iOS Safari:</strong> Tap <strong>Share</strong> (bottom bar) → <strong>Add to Home Screen</strong>.</li>
+            <li>Tap <strong>🔔 Sound Alert</strong> once to unlock audible tool-change chimes while in another room.</li>
+          </ol>
+        </div>
+
+        <div class="guide-card">
+          <h4>2. Stock CrossPoint (Plugin Hub + Sleep Screen)</h4>
+          <div style="margin:6px 0 8px;">
+            <a href="/api/monitor/crosspoint/plugin.zip" download="z1-monitor-crosspoint-plugin.zip" class="btn btn-sm btn-accent" id="linkDownloadCrosspointGuide" style="width:100%;">
+              ⬇ Download z1-monitor Plugin (.zip)
+            </a>
+          </div>
+          <ol>
+            <li>Copy the <strong>CrossPoint Plugin Hub Repo</strong> URL above (<code>http://&lt;pc-lan-ip&gt;:8421/api/monitor/crosspoint/hub/catalog.json</code>) and add it at <code>http://&lt;reader-ip&gt;/plugins</code> → <strong>Plugin Hub</strong> → <strong>Custom catalogs</strong> → <strong>Add catalog</strong> → <strong>Install</strong> (first install pre-fills this PC's LAN IP &amp; port; future <strong>Update</strong> / <strong>Reinstall</strong> via <strong>Refresh selected catalog</strong> preserves your <code>config.json</code>, or unzip <code>.zip</code> manually to <code>/.crosspoint/plugins/z1-monitor/</code>).</li>
+            <li>Enable <strong>Settings → Connectivity → Plugins → On</strong>, set <strong>Settings → Display → Sleep Screen → Custom</strong>, and set <strong>Quick Resume on Timeout → Off</strong> (or click <strong>Activate Custom Sleep Screen</strong> at <code>http://&lt;reader-ip&gt;/plugins</code>).</li>
+            <li>Every time CrossPoint enters sleep (<code>sleep.enter</code>), it syncs <code>/api/monitor/sleep.bmp</code> → <code>/sleep.bmp</code> showing <strong>Captured Date &amp; Time</strong> + <strong>Wall-Clock Completion / Next Tool-Change Time</strong>!</li>
+          </ol>
+        </div>
+
+        <div class="guide-card guide-card-wide" data-role="xteink-dualboot-card">
+          <h4>3. Xteink Pro 6-Tab Touchscreen Firmware (Dual-Boot Installer &amp; Slot Guide)</h4>
+
+          <div class="xteink-installer-grid">
+            <!-- Left: In-Browser WebSerial USB Flasher + 1-Click MicroSD Update Bundle -->
+            <div class="xteink-installer-panel">
+              <div class="xteink-field-label">Select Xteink Hardware Model</div>
+              <select class="xteink-board-select" data-role="xteink-board-select" aria-label="Select Xteink hardware model">
+                <option value="x4pro" selected>Xteink X4 Pro (ESP32-S3 Touch)</option>
+                <option value="x4c">Xteink X4 Classic (ESP32-S3 Buttons)</option>
+                <option value="x4">Xteink X4 / X3 (ESP32-C3)</option>
+              </select>
+
+              <div class="xteink-board-meta" data-role="xteink-board-meta">
+                Reads <code>0x8000</code> partition table + <code>otadata</code> · flashes Z1 Monitor into the inactive slot (preserving your active CrossPoint)
+              </div>
+
+              <label class="xteink-checkbox-row" data-role="xteink-dualboot-opt-wrap">
+                <input type="checkbox" data-role="xteink-chk-flash-crosspoint">
+                <span class="xteink-checkbox-copy">
+                  <strong>Also install Dual-Boot CrossPoint 2.0 in Primary Slot (<code>ota_0</code>) for ~2s 2-way switching</strong>
+                  <span class="xteink-checkbox-hint" data-role="xteink-dualboot-opt-hint">Installs CrossPoint 2.0 with a <strong>CNC Monitor</strong> tile in the top <strong>Header Quick-Settings Dropdown</strong> (Brightness / Warmth / Night / Orientation); books &amp; settings in <code>spiffs</code> and MicroSD stay untouched.</span>
+                </span>
+              </label>
+
+              <div class="xteink-port-helper" data-role="xteink-port-helper">
+                <div class="xteink-port-status" data-role="xteink-port-status">
+                  🔌 No ESP32 USB device detected on this PC yet — plug in your Xteink via USB-C (data cable) and its COM port will light up here.
+                </div>
+                <div class="xteink-port-tools">
+                  <button type="button" class="btn btn-xs" data-role="xteink-btn-change-port" hidden title="Pick a different USB serial port in the browser dialog">
+                    Change Port
+                  </button>
+                  <label class="xteink-filter-toggle" title="Check to also list legacy COM1 or Bluetooth virtual ports in Chrome's serial popup">
+                    <input type="checkbox" data-role="xteink-chk-show-all-ports">
+                    <span>Show non-ESP ports</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="xteink-action-stack">
+                <div class="xteink-local-bin-box" data-role="xteink-local-bin-box" hidden>
+                  <div class="xteink-local-bin-title">
+                    📦 Static Mode Firmware Source (GitHub Releases)
+                  </div>
+                  <div class="xteink-local-bin-hint" data-role="xteink-local-bin-hint">
+                    Download the matching <code>.bin</code> from GitHub Releases and select it here to flash over USB with zero server required.
+                  </div>
+                  <label class="xteink-local-bin-field">
+                    <span>Z1 Monitor <code>.bin</code>:</span>
+                    <input type="file" accept=".bin" data-role="xteink-local-fw-input" />
+                  </label>
+                  <label class="xteink-local-bin-field">
+                    <span>Optional Dual-Boot CrossPoint <code>.bin</code>:</span>
+                    <input type="file" accept=".bin" data-role="xteink-local-cp-input" />
+                  </label>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-role="xteink-btn-flash-usb">
+                  ⚡ Flash Z1 Monitor via USB (Preserve CrossPoint)
+                </button>
+                <button type="button" class="btn btn-sm" data-role="xteink-btn-switch-usb" title="Flip otadata boot pointer (ota_0 ↔ ota_1) over USB in ~1 s without erasing either app">
+                  ⇄ Switch Boot Slot via USB (~1 s)
+                </button>
+                <a href="/api/monitor/xteink/sd-bundle.zip?board=x4pro" download="z1-monitor-xteink-x4pro-sd-bundle.zip" class="btn btn-sm btn-accent" data-role="xteink-sd-bundle-link">
+                  ⬇ Download SD Update Bundle (.zip)
+                </a>
+              </div>
+
+              <div class="xteink-usb-notice" data-role="xteink-usb-notice" hidden></div>
+
+              <div class="xteink-progress-wrap" data-role="xteink-progress-wrap" hidden>
+                <div class="xteink-progress-head">
+                  <span data-role="xteink-progress-label">Connecting over USB…</span>
+                  <span class="mono-val" data-role="xteink-progress-pct">0%</span>
+                </div>
+                <div class="xteink-progress-bar">
+                  <div class="xteink-progress-fill" data-role="xteink-progress-fill" style="width:0%;"></div>
+                </div>
+              </div>
+
+              <pre class="xteink-flash-log" data-role="xteink-flash-log" hidden></pre>
+            </div>
+
+            <!-- Right: Clear Explanation of Dual-Boot Slots, Installation & Switching -->
+            <div class="xteink-guide-details">
+              <div class="xteink-guide-block">
+                <strong>What the Two Slots Mean:</strong>
+                <p>
+                  Xteink's 16 MB flash has two independent app slots — <code>ota_0</code> (<code>0x10000</code>) and <code>ota_1</code> (<code>0x7F0000</code> on factory X4 Pro/X4C, or <code>0x650000</code> on custom CrossPoint tables) — plus an 8 KB <code>otadata</code> boot pointer (<code>0xE000</code>). Over USB, the installer reads your device's live <code>0x8000</code> partition table + <code>otadata</code> to target the exact slot offsets and verifies the flash readback before rebooting. Your books &amp; settings live separately in <code>spiffs</code> (<code>0xFD0000</code> / <code>0xC90000</code>), <code>NVS</code> (<code>0x9000</code>), and MicroSD.
+                </p>
+              </div>
+
+              <div class="xteink-guide-block">
+                <strong>How to Install (Both Firmwares + Patch Included in SD <code>.zip</code>):</strong>
+                <p>
+                  <strong>⬇ Download SD Update Bundle (.zip)</strong> includes <code data-role="xteink-fw-filename">z1_cnc_monitor_x4pro.bin</code>, pre-patched CrossPoint 2.0 <code data-role="xteink-cp-fw-filename">crosspoint_dualboot_x4pro.bin</code>, <code>crosspoint_dualboot_patch.diff</code>, and pre-filled <code>z1_monitor.json</code>:
+                </p>
+                <ul>
+                  <li><strong>Option A — USB Cable (Chrome / Edge):</strong> Plug in your Xteink (its exact <code>COM</code> port highlights in green on the left!), optionally check <strong>Also install Dual-Boot CrossPoint 2.0 in Primary Slot (<code>ota_0</code>)</strong> for ~2 s 2-way switching, and click <strong>⚡ Flash</strong>. Put <code>z1_monitor.json</code> on your MicroSD root (Wi-Fi auto-imports from <code>/.crosspoint/wifi.json</code>).</li>
+                  <li><strong>Option B — MicroSD Only (Zero USB / Zero Compile):</strong> Unzip the bundle to your MicroSD root. To load <strong>both slots</strong> for ~2 s 2-way switching: <strong>(1)</strong> in CrossPoint open <strong>Settings → System → SD Card Firmware Update</strong> and select <code data-role="xteink-cp-fw-filename-step">crosspoint_dualboot_x4pro.bin</code> first; <strong>(2)</strong> once rebooted into Dual-Boot CrossPoint 2.0, open <strong>Settings → System → SD Card Firmware Update</strong> again and select <code data-role="xteink-fw-filename-step">z1_cnc_monitor_x4pro.bin</code>. <em>(Or skip step 1 to keep stock CrossPoint untouched.)</em></li>
+                </ul>
+              </div>
+
+              <div class="xteink-guide-block">
+                <strong>How Switching Between Firmwares Works:</strong>
+                <ul>
+                  <li><strong>Z1 Monitor → CrossPoint (~2 s):</strong> Tap <strong><code>CONTROL</code> → <code>CROSSPOINT</code></strong> on the touchscreen (or hold <strong>Home / Back</strong> for <code>1.5 s</code>) to flip <code>otadata</code> and reboot straight into CrossPoint.</li>
+                  <li><strong>CrossPoint → Z1 Monitor:</strong> With <strong>Dual-Boot CrossPoint 2.0</strong> installed, open the top <strong>Header Quick-Settings Dropdown</strong> (tap/pull down the top header bar on X4 Pro, or hold <strong>Back</strong> on Home on X4C/X4, where Brightness, Warmth, Night Mode, and Orientation live) and select <strong>CNC Monitor</strong> (~2 s)! On <strong>stock CrossPoint</strong>, re-select <code data-role="xteink-fw-filename-switch">z1_cnc_monitor_x4pro.bin</code> under <strong>Settings → System → SD Card Firmware Update</strong> (~12 s) or click <strong>⇄ Switch Boot Slot via USB</strong> (~1 s).</li>
+                </ul>
+              </div>
+
+              <details class="xteink-patch-drawer" data-role="xteink-patch-drawer">
+                <summary>Build from source / how to apply <code>crosspoint_dualboot_patch.diff</code></summary>
+                <div class="xteink-patch-body">
+                  <p>
+                    Want to inspect or compile the CrossPoint Reader menu patch yourself? Grab <a href="/api/monitor/xteink/crosspoint-patch.diff" download="crosspoint_dualboot_patch.diff" data-role="xteink-patch-download-link"><strong>⬇ crosspoint_dualboot_patch.diff</strong></a> (also inside the SD <code>.zip</code>) and build with PlatformIO:
+                  </p>
+                  <pre class="xteink-patch-code">git clone -c core.autocrlf=false --recurse-submodules https://github.com/crosspoint-reader/crosspoint-reader.git
+cd crosspoint-reader
+git checkout 177d0694013feb89e6ae93e16569df28ac819746
+git submodule update --init --recursive
+git apply /path/to/crosspoint_dualboot_patch.diff
+pio run -e <span data-role="xteink-cp-pio-env">x4pro-gh_release</span></pre>
+                  <div class="xteink-patch-footnote">
+                    PlatformIO envs: <code>x4pro-gh_release</code> (X4 Pro), <code>x4c-gh_release</code> (X4 Classic), <code>gh_release</code> (X4 / X3) → copy <code>.pio/build/&lt;env&gt;/firmware.bin</code> to MicroSD.
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./z1_standalone.js"></script>
+  <script type="module" src="./monitor.js"></script>
+  <script>if (window.isSecureContext && "serviceWorker" in navigator && window.location.pathname.indexOf("/monitor") === 0) { navigator.serviceWorker.register("/api/monitor/sw.js", { scope: "/monitor" }).catch(() => {}); }</script>
+</body>
+</html>

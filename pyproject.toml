@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "z1-monitor"
+version = "1.0.0"
+description = "Standalone Makera Z1 CNC Live Telemetry, Tool-Change Countdown, Web PWA & Multi-ESP32 Display Server"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "ChanSmith" }]
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.29.0",
+    "websockets>=12.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.2.0",
+    "python-multipart>=0.0.9",
+    "cryptography>=42.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ChanSmith/z1-monitor"
+Repository = "https://github.com/ChanSmith/z1-monitor"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+z1-monitor = "z1_monitor.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["z1_monitor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

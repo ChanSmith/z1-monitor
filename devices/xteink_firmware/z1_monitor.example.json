@@ -1,0 +1,12 @@
+{
+  "host": "192.168.1.100",
+  "port": 8421,
+  "ssid": "",
+  "password": "",
+  "poll_sec": 30,
+  "allow_machine_actions": false,
+  "frontlight_pct": 0,
+  "frontlight_warmth": 50,
+  "idle_sleep_min": 15,
+  "full_refresh_every": 20
+}

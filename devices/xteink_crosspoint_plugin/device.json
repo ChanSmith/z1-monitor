@@ -1,0 +1,37 @@
+{
+  "title": "Makera Monitor",
+  "description": "           CNC job monitor & sleep-screen status snapshot.",
+  "config": {
+    "file": "config.json"
+  },
+  "browse": {
+    "format": "json",
+    "url": "http://{cfg.host}:{cfg.port}/api/monitor/crosspoint/catalog.json",
+    "method": "GET",
+    "items": "items",
+    "fields": {
+      "id": "id",
+      "title": "title",
+      "author": "author",
+      "description": "description",
+      "url": "download_url",
+      "details_url": "details_url",
+      "details_format": "details_format"
+    },
+    "page_size": 10
+  },
+  "download": {
+    "url": "http://{cfg.host}:{cfg.port}/api/monitor/crosspoint/detail?item={id}&fetch=1",
+    "method": "GET",
+    "dest_dir": "/.crosspoint/plugins/z1-monitor/snapshots",
+    "filename": "z1_status_snapshot.html"
+  },
+  "events": {
+    "sleep.enter": {
+      "download": {
+        "url": "http://{cfg.host}:{cfg.port}/api/monitor/sleep.bmp?orient={cfg.orient}&fmt={cfg.fmt}&ts={event.ts}",
+        "dest": "/sleep.bmp"
+      }
+    }
+  }
+}

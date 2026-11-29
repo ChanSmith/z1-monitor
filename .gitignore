@@ -1,0 +1,50 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# Pytest & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Runtime Makera Z1 auto-reconnect state, TLS keys & local secrets
+.z1_monitor_cache/
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+*.keystore
+*.log
+
+# PlatformIO intermediate build clutter, local custom fonts & compiled release binaries
+devices/*/.pio/
+devices/xteink_firmware/dist/*.bin
+devices/xteink_firmware/dist/*.zip
+devices/esp32_touch_7/font_config.json
+devices/esp32_touch_7/tools/.font_cache/
+devices/esp32_touch_7/managed_components/
+devices/esp32_touch_7/.dummy/
+devices/esp32_touch_7/CMakeLists.txt
+devices/esp32_touch_7/dependencies.lock
+devices/esp32_touch_7/sdkconfig.defaults
+devices/esp32_touch_7/sdkconfig.*
+devices/android_widget/.gradle/
+devices/android_widget/app/build/
+devices/android_widget/local.properties
+*.apk
+
+# OS / Editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,69 @@
+name: Deploy Static Web App to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage static site bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          rm -rf _site
+          mkdir -p _site/firmware
+          cp -r static/* _site/
+          cp _site/monitor.html _site/index.html
+          cp LICENSE THIRD_PARTY_LICENSES.md _site/
+
+          # Optional: bundle prebuilt .bin assets from the latest GitHub Release so
+          # same-origin 1-click WebSerial flashing works without checking .bin files into git.
+          if gh release view --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release download --repo "$GH_REPO" --pattern "*.bin" --dir _site/firmware || true
+          fi
+
+          # Generate a lightweight manifest of available same-origin firmware binaries
+          python3 - <<'PY'
+          import json, os, pathlib
+          fw_dir = pathlib.Path("_site/firmware")
+          bins = sorted(p.name for p in fw_dir.glob("*.bin")) if fw_dir.is_dir() else []
+          meta = {
+              "repo": os.environ.get("GH_REPO", ""),
+              "releases_url": f"https://github.com/{os.environ.get('GH_REPO', '')}/releases/latest" if os.environ.get("GH_REPO") else "",
+              "firmware_files": bins,
+          }
+          (fw_dir / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

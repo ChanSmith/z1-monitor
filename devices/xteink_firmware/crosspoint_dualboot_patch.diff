@@ -1,0 +1,308 @@
+# Makera Z1 / CoinCam Dual-Boot Switcher Patch for CrossPoint Reader 2.0
+# Upstream repository : https://github.com/crosspoint-reader/crosspoint-reader
+# Verified commit SHA : 177d0694013feb89e6ae93e16569df28ac819746
+#
+# Adds a quick-action "CNC Monitor" button directly inside CrossPoint's Header
+# Quick-Settings Dropdown (alongside Brightness, Warmth, Night Mode, and
+# Orientation; also reachable on button-only boards via long-pressing Back on
+# Home) so switching into Z1 CNC Monitor in the opposite OTA slot takes ~2s
+# with zero MicroSD writes, and marks the running slot valid on boot.
+#
+# Usage:
+#   git clone -c core.autocrlf=false --recurse-submodules https://github.com/crosspoint-reader/crosspoint-reader.git
+#   cd crosspoint-reader
+#   git checkout 177d0694013feb89e6ae93e16569df28ac819746
+#   git submodule update --init --recursive
+#   git apply /path/to/crosspoint_dualboot_patch.diff
+#   pio run -e x4pro-gh_release   # Xteink X4 Pro     -> .pio/build/x4pro-gh_release/firmware.bin
+#   pio run -e x4c-gh_release     # Xteink X4 Classic -> .pio/build/x4c-gh_release/firmware.bin
+#   pio run -e gh_release         # Xteink X4 / X3    -> .pio/build/gh_release/firmware.bin
+diff --git a/lib/I18n/translations/english.yaml b/lib/I18n/translations/english.yaml
+index ab93036..e54c7e0 100644
+--- a/lib/I18n/translations/english.yaml
++++ b/lib/I18n/translations/english.yaml
+@@ -592,6 +592,8 @@ STR_KB_HINT_UPPER_SECONDARY: "Hold SELECT for UPPERCASE or secondary char"
+ STR_KB_HINT_LOWER_SECONDARY: "Hold SELECT for lowercase or secondary char"
+ STR_KB_HINT_URL_SNIPPETS: "Press URL for snippets"
+ STR_SD_FIRMWARE_UPDATE: "SD Card Firmware Update"
++STR_BOOT_CNC_MONITOR: "CNC Monitor"
++STR_OTHER_SLOT_EMPTY: "No firmware in other slot"
+ STR_SELECT_FIRMWARE_FILE: "Select firmware file (.bin)"
+ STR_NO_BIN_FILES: "No .bin files found"
+ STR_VALIDATING_FIRMWARE: "Validating firmware..."
+diff --git a/src/activities/ActivityManager.cpp b/src/activities/ActivityManager.cpp
+index 4052d95..5149ca1 100644
+--- a/src/activities/ActivityManager.cpp
++++ b/src/activities/ActivityManager.cpp
+@@ -131,16 +131,20 @@ void ActivityManager::loop() {
+     // panels' etched glass makes unreliable). The reader keeps its clean page
+     // (no status bar there to tap). Touch boards only, like the swipe itself.
+     bool statusBarTap = false;
+-    if (mappedInput.hasTouch() && (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
+-                                   currentActivity->name == "Settings" || currentActivity->name == "SettingsList" ||
+-                                   currentActivity->name == "NetworkModeSelection")) {
++    if (mappedInput.hasTouch() &&
++        (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
++         currentActivity->name == "Library" || currentActivity->name == "PluginCatalog" ||
++         currentActivity->name == "Settings" || currentActivity->name == "SettingsList" ||
++         currentActivity->name == "NetworkModeSelection")) {
+       int tx = 0;
+       int ty = 0;
+       // The header back button shares this band; its taps stay Back.
+       statusBarTap = mappedInput.wasScreenTapped(tx, ty) && ty < 44 && !HeaderBackTapTarget::contains(tx, ty);
+     }
+-    if (mappedInput.hasTouch() && currentActivity->name != "FrontlightPanel" &&
+-        (statusBarTap || mappedInput.wasLightPanelGesture())) {
++    const bool buttonControlCenter = !mappedInput.hasTouch() && currentActivity->name == "Home" &&
++                                     mappedInput.wasLongPressed(MappedInputManager::Button::Back, 500);
++    if (currentActivity->name != "FrontlightPanel" &&
++        (buttonControlCenter || (mappedInput.hasTouch() && (statusBarTap || mappedInput.wasLightPanelGesture())))) {
+       haptic_feedback::touchAction();
+       pushActivity(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput));
+       return;
+diff --git a/src/activities/util/FrontlightPanelActivity.cpp b/src/activities/util/FrontlightPanelActivity.cpp
+index b4ca2b3..4a25527 100644
+--- a/src/activities/util/FrontlightPanelActivity.cpp
++++ b/src/activities/util/FrontlightPanelActivity.cpp
+@@ -1,11 +1,15 @@
+ #include "FrontlightPanelActivity.h"
+ 
+ #include <BlePageTurner.h>
++#include <BoardConfig.h>
+ #include <FreeInkUIIcon.h>
+ #include <GfxRenderer.h>
+ #include <HalFrontlight.h>
+ #include <HalGPIO.h>
+ #include <I18n.h>
++#include <esp_ota_ops.h>
++#include <esp_partition.h>
++#include <esp_system.h>
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -18,6 +22,7 @@
+ #include "components/icons/customListIcons.h"
+ #include "components/icons/listIcons.h"
+ #include "components/icons/readerToolbarIcons.h"
++#include "network/OtaBootSwitch.h"
+ #include "util/SlideSwitch.h"
+ 
+ namespace fui = freeink::ui;
+@@ -28,7 +33,8 @@ constexpr fui::ActionId ACTION_WARMTH = 2;
+ constexpr fui::ActionId ACTION_TOGGLE = 3;
+ constexpr fui::ActionId ACTION_BRIGHTNESS_STEP = 4;
+ constexpr fui::ActionId ACTION_WARMTH_STEP = 5;
+-constexpr fui::ActionId ACTION_TILE = 6;  // value = tile index
++constexpr fui::ActionId ACTION_TILE = 6;  // value = tile index (0..4 quick tiles, 5 = dual-boot switch)
++constexpr int kTileBootOtherSlot = 5;
+ 
+ // iOS-style geometry. The panel is a card hanging from the top of the screen:
+ // a grabber, full-width slider pills, then a row of quick-setting icons. The chrome
+@@ -39,6 +45,9 @@ constexpr int16_t kGrabberHeight = 5;     // fui::SheetProps default, mirrored h
+ constexpr int16_t kSliderRowHeight = 56;  // the pill itself (finger-sized)
+ constexpr int16_t kQuickControlSize = kSliderRowHeight;
+ constexpr int16_t kQuickIconSize = 32;
++constexpr int16_t kDualBootRowHeight = 48;
++constexpr int16_t kDualBootIconSize = 24;
++constexpr int16_t kDualBootIconGap = 8;
+ // One percent per press, on the -/+ buttons and on the physical Left/Right keys
+ // alike (both repeat while held), so a level can be set exactly.
+ constexpr int BRIGHTNESS_STEP = 1;
+@@ -74,6 +83,7 @@ void FrontlightPanelActivity::onEnter() {
+   if (SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_OFF) {
+     touchModeRestore = SETTINGS.touchReaderControls;
+   }
++  focusDualBoot = !mappedInput.hasTouch() && !BoardConfig::isPicco();
+ 
+   resetUi();
+   app.on(ACTION_BRIGHTNESS, &FrontlightPanelActivity::onBrightnessEvent, this);
+@@ -190,11 +200,45 @@ void FrontlightPanelActivity::runTile(const int idx) {
+       SETTINGS.saveToFile();
+       requestUpdate();
+       break;
++    case kTileBootOtherSlot:
++      bootOtherSlot();
++      break;
+     default:
+       break;
+   }
+ }
+ 
++void FrontlightPanelActivity::bootOtherSlot() {
++  const esp_partition_t* running = esp_ota_get_running_partition();
++  const esp_partition_subtype_t targetSub =
++      (running && running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) ? ESP_PARTITION_SUBTYPE_APP_OTA_1
++                                                                       : ESP_PARTITION_SUBTYPE_APP_OTA_0;
++  const esp_partition_t* next = esp_partition_find_first(ESP_PARTITION_TYPE_APP, targetSub, nullptr);
++  if (!next) {
++    next = esp_ota_get_next_update_partition(nullptr);
++  }
++  uint8_t magic = 0;
++  if (next && (!running || next->address != running->address) &&
++      esp_partition_read(next, 0, &magic, 1) == ESP_OK && magic == 0xE9) {
++    persistLightSettings();
++    SETTINGS.saveToFile();
++    if (ota_boot::switchTo(next)) {
++      {
++        RenderLock lock;
++        GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
++      }
++      delay(50);
++      esp_restart();
++    }
++  }
++  {
++    RenderLock lock;
++    GUI.drawPopup(renderer, tr(STR_OTHER_SLOT_EMPTY));
++  }
++  delay(1200);
++  requestUpdate();
++}
++
+ void FrontlightPanelActivity::adjustBrightness(const int delta) {
+   int next = static_cast<int>(brightness) + delta;
+   if (next < MIN_BRIGHTNESS) next = MIN_BRIGHTNESS;
+@@ -271,11 +315,24 @@ void FrontlightPanelActivity::loop() {
+     close();
+     return;
+   }
+-  if (!Frontlight.present()) return;
++  const bool hasDualBoot = !BoardConfig::isPicco();
++  if (!mappedInput.hasTouch() && hasDualBoot && Frontlight.present()) {
++    if (mappedInput.wasPressed(MappedInputManager::Button::Up) ||
++        mappedInput.wasPressed(MappedInputManager::Button::Down)) {
++      focusDualBoot = !focusDualBoot;
++      requestUpdate();
++      return;
++    }
++  }
+   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+-    if (!slideSwitchOwnsLight()) toggleLight();
++    if (!mappedInput.hasTouch() && hasDualBoot && (focusDualBoot || !Frontlight.present())) {
++      bootOtherSlot();
++      return;
++    }
++    if (Frontlight.present() && !slideSwitchOwnsLight()) toggleLight();
+     return;
+   }
++  if (!Frontlight.present()) return;
+ 
+   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left},
+                                        [this] { adjustBrightness(-BRIGHTNESS_STEP); });
+@@ -302,6 +359,10 @@ int FrontlightPanelActivity::computePanelBottom() const {
+   // Icons are touch targets, so a buttons-only board gets no row and the
+   // sheet is exactly the frontlight controls.
+   if (mappedInput.hasTouch()) y += kQuickControlSize;
++  if (!BoardConfig::isPicco()) {
++    if (mappedInput.hasTouch() || Frontlight.present()) y += tokens.spaceMd;
++    y += kDualBootRowHeight;
++  }
+   // The sheet's grabber band: content margin + grabber + air to the edge.
+   // buildPanelScreen() feeds the same theme spacings into SheetProps.
+   y += 2 * (tokens.spaceLg + tokens.spaceMd) + kGrabberHeight;
+@@ -433,6 +494,40 @@ void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
+       if (!switchOwned) screen.frame().hit(slot, ACTION_TILE, static_cast<int16_t>(id), fui::InputTouch);
+     }
+   }
++
++  if (!BoardConfig::isPicco()) {
++    if (mappedInput.hasTouch() || Frontlight.present()) {
++      screen.spacer(theme.spaceMd);
++    }
++    const fui::Rect btnRect = screen.takeTop(kDualBootRowHeight);
++    const fui::State baseState = (!mappedInput.hasTouch() && focusDualBoot) ? fui::StateSelected : fui::StateNormal;
++    const fui::State btnState = screen.frame().stateFor(ACTION_TILE, kTileBootOtherSlot, baseState);
++    const bool filled = fui::hasState(btnState, fui::StateSelected) || fui::hasState(btnState, fui::StateActive);
++    const fui::Paint ink = fui::Paint::solid(fui::Color::Black);
++    if (filled) {
++      screen.target().fill(btnRect, ink, theme.controlRadius);
++    } else {
++      screen.target().stroke(btnRect, ink, 2, theme.controlRadius);
++    }
++    const char* label = tr(STR_BOOT_CNC_MONITOR);
++    const fui::Paint fg = fui::Paint::solid(filled ? fui::Color::White : fui::Color::Black);
++    fui::TextStyle textStyle = fui::textStyleWithForeground(theme.bodyText, fg);
++    textStyle.align = fui::TextAlign::Left;
++    const fui::Size labelSize = screen.target().measureText(textStyle.font, label, textStyle);
++    const int16_t totalW = static_cast<int16_t>(kDualBootIconSize + kDualBootIconGap + labelSize.width);
++    const int16_t startX =
++        static_cast<int16_t>(btnRect.x + std::max<int16_t>(8, (btnRect.width - totalW) / 2));
++    const fui::Rect iconRect{startX, static_cast<int16_t>(btnRect.y + (btnRect.height - kDualBootIconSize) / 2),
++                             kDualBootIconSize, kDualBootIconSize};
++    screen.target().bitmap(iconRect, fui::bitmapFromIcon(icon_arrow_left_right_24), fui::BitmapMode::Center, fg);
++    const int16_t textX = static_cast<int16_t>(startX + kDualBootIconSize + kDualBootIconGap);
++    const fui::Rect textRect{textX, btnRect.y, static_cast<int16_t>(std::max<int16_t>(0, btnRect.right() - textX)),
++                             btnRect.height};
++    screen.target().text(textRect, label, textStyle);
++    if (mappedInput.hasTouch()) {
++      screen.frame().hit(btnRect, ACTION_TILE, kTileBootOtherSlot, fui::InputTouch);
++    }
++  }
+ }
+ 
+ void FrontlightPanelActivity::render(RenderLock&&) {
+diff --git a/src/activities/util/FrontlightPanelActivity.h b/src/activities/util/FrontlightPanelActivity.h
+index 58319ae..6340be0 100644
+--- a/src/activities/util/FrontlightPanelActivity.h
++++ b/src/activities/util/FrontlightPanelActivity.h
+@@ -32,6 +32,7 @@ class FrontlightPanelActivity final : public Activity, private UiAppHost {
+   // remembered mode, so a Swipe or Inverted Tap user gets their mode back
+   // rather than the Tap default. Seeded from the setting in onEnter().
+   uint8_t touchModeRestore = CrossPointSettings::TOUCH_READER_ON;
++  bool focusDualBoot = false;
+   int panelBottom = 0;
+ 
+   // Quick settings, left to right: night mode, refresh, orientation, touch, Bluetooth.
+@@ -59,6 +60,7 @@ class FrontlightPanelActivity final : public Activity, private UiAppHost {
+   void adjustWarmth(int delta);
+   void toggleLight();
+   void runTile(int idx);
++  void bootOtherSlot();
+   // Copy the panel's live brightness/warmth/lightOn into SETTINGS and save if
+   // anything actually changed. onExit() runs it on every way out.
+   void persistLightSettings();
+diff --git a/src/components/icons/customListIcons.h b/src/components/icons/customListIcons.h
+index 0702132..4a0ce0b 100644
+--- a/src/components/icons/customListIcons.h
++++ b/src/components/icons/customListIcons.h
+@@ -52,3 +52,20 @@ static constexpr uint8_t icon_checkbox_on_32_bits[] = {
+     0xE7, 0xE7, 0xFF, 0xFF, 0xE7, 0xE7, 0xFF, 0xFF, 0xE7, 0xE3, 0xFF, 0xFF, 0xC7, 0xE0, 0x00, 0x00, 0x07, 0xF0, 0x00,
+     0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+ static constexpr freeink::Icon icon_checkbox_on_32 = {32, 32, 16, icon_checkbox_on_32_bits};
++
++// arrow-left-right (lucide: arrow-left-right) — dual-boot firmware slot switch
++static constexpr uint8_t icon_arrow_left_right_24_bits[] = {
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFC, 0x7F, 0xFF, 0xF8, 0xFF, 0xFF, 0xF1, 0xFF, 0xFF,
++    0xE0, 0x00, 0x0F, 0xE0, 0x00, 0x0F, 0xF1, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFC, 0x7F, 0xFF, 0xFE, 0xFF, 0xFF,
++    0xFF, 0xFF, 0x7F, 0xFF, 0xFE, 0x3F, 0xFF, 0xFF, 0x1F, 0xFF, 0xFF, 0x8F, 0xF0, 0x00, 0x07, 0xF0, 0x00, 0x07,
++    0xFF, 0xFF, 0x8F, 0xFF, 0xFF, 0x1F, 0xFF, 0xFE, 0x3F, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++static constexpr freeink::Icon icon_arrow_left_right_24 = {24, 24, 12, icon_arrow_left_right_24_bits};
++static constexpr uint8_t icon_arrow_left_right_32_bits[] = {
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x9F, 0xFF, 0xFF, 0xFF, 0x1F, 0xFF,
++    0xFF, 0xFE, 0x0F, 0xFF, 0xFF, 0xFC, 0x1F, 0xFF, 0xFF, 0xF8, 0x3F, 0xFF, 0xFF, 0xF0, 0x00, 0x00, 0x1F, 0xF0, 0x00,
++    0x00, 0x1F, 0xF0, 0x00, 0x00, 0x1F, 0xF8, 0x3F, 0xFF, 0xFF, 0xFC, 0x1F, 0xFF, 0xFF, 0xFE, 0x0F, 0xFF, 0xFF, 0xFF,
++    0x0F, 0xFF, 0xFF, 0xFF, 0x9F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD, 0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xF0, 0x7F,
++    0xFF, 0xFF, 0xF8, 0x3F, 0xFF, 0xFF, 0xFC, 0x1F, 0xF8, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x00,
++    0x0F, 0xFF, 0xFF, 0xFE, 0x1F, 0xFF, 0xFF, 0xFC, 0x3F, 0xFF, 0xFF, 0xF8, 0x7F, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF,
++    0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++static constexpr freeink::Icon icon_arrow_left_right_32 = {32, 32, 15, icon_arrow_left_right_32_bits};
+diff --git a/src/main.cpp b/src/main.cpp
+index 3876935..1746007 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -23,6 +23,7 @@
+ #include <XteinkDetect.h>
+ #include <builtinFonts/all.h>
+ #include <esp_heap_caps.h>
++#include <esp_ota_ops.h>
+ #include <esp_wifi.h>
+ #include <time.h>
+ 
+@@ -683,6 +684,7 @@ void setup() {
+ #endif
+ 
+   HalSystem::begin();
++  esp_ota_mark_app_valid_cancel_rollback();
+   // checkPanic() clears the watchdog capture marker after a successful SD
+   // dump, so retain the boot classification for the later activity route.
+   const bool rebootedFromPanic = HalSystem::isRebootFromPanic();

@@ -1,0 +1,19 @@
+{
+  "name": "z1-monitor",
+  "title": "Makera Z1 CNC Monitor",
+  "description": "Automatic CNC job sleep-screen snapshot (tool change/completion time) and live job \"catalog\" for Makera Z1.",
+  "author": "ChanSmith",
+  "version": "1.2.9",
+  "mount": "settings",
+  "files": [
+    "manifest.json",
+    "device.json",
+    "config.json",
+    "plugin.js",
+    "README.md"
+  ],
+  "compatibility": {
+    "firmware_family": "crosspoint",
+    "plugin_api_min": 1
+  }
+}
