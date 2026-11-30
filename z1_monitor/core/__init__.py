@@ -52,6 +52,7 @@ from .protocol import (
     SdFileEntry,
     Z1DiscoveryScanner,
     Z1Telemetry,
+    Z1TransferCancelledError,
     Z1TransferError,
     Z1TransferRejectedError,
     build_frame,

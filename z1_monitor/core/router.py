@@ -29,7 +29,7 @@ from .camera import (
     pack_camera_patch_header,
     parse_rect,
 )
-from .protocol import Z1TransferError, Z1TransferRejectedError
+from .protocol import Z1TransferCancelledError, Z1TransferError, Z1TransferRejectedError
 from .service import MONITOR_SERVICE, MonitorService, detect_lan_ip
 
 _ORIG_DETECT_LAN_IP = detect_lan_ip
@@ -1467,6 +1467,10 @@ def create_core_monitor_router(
         auto_blow = True
         auto_blow_power: Optional[int] = None
         start = True
+        async_mode = _parse_bool(
+            request.query_params.get("async") or request.query_params.get("async_mode"),
+            False,
+        )
 
         try:
             if "multipart/form-data" in ctype:
@@ -1484,6 +1488,8 @@ def create_core_monitor_router(
                 auto_blow = _parse_bool(form.get("auto_blow"), True)
                 auto_blow_power = _parse_opt_int_field(form.get("auto_blow_power"), "auto_blow_power")
                 start = _parse_bool(form.get("start"), True)
+                if form.get("async") is not None or form.get("async_mode") is not None:
+                    async_mode = _parse_bool(form.get("async") or form.get("async_mode"), async_mode)
             else:
                 try:
                     body = await request.json()
@@ -1523,6 +1529,8 @@ def create_core_monitor_router(
                 auto_blow = _parse_bool(body.get("auto_blow"), True)
                 auto_blow_power = _parse_opt_int_field(body.get("auto_blow_power"), "auto_blow_power")
                 start = _parse_bool(body.get("start"), True)
+                if "async" in body or "async_mode" in body:
+                    async_mode = _parse_bool(body.get("async") if "async" in body else body.get("async_mode"), async_mode)
 
             if not filename:
                 raise ValueError("Missing 'filename'")
@@ -1537,6 +1545,21 @@ def create_core_monitor_router(
             )
 
         try:
+            if async_mode:
+                res = svc.start_z1_job_async(
+                    filename=filename,
+                    content=raw_content,
+                    auto_z_probe=auto_z_probe,
+                    xmin=xmin,
+                    ymin=ymin,
+                    z_probe_offset_x=z_probe_offset_x,
+                    z_probe_offset_y=z_probe_offset_y,
+                    auto_blow=auto_blow,
+                    auto_blow_power=auto_blow_power,
+                    start=start,
+                )
+                return JSONResponse(status_code=202, content=res, headers=no_store)
+
             res = await asyncio.to_thread(
                 svc.submit_z1_job,
                 filename=filename,
@@ -1557,6 +1580,13 @@ def create_core_monitor_router(
                 content={"ok": False, "error": msg, "detail": msg},
                 headers=no_store,
             )
+        except Z1TransferCancelledError as exc:
+            msg = str(exc) or "Upload cancelled"
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "cancelled": True, "error": msg, "detail": msg},
+                headers=no_store,
+            )
         except Z1TransferRejectedError as exc:
             msg = str(exc) or "Makera Z1 rejected job submission"
             return JSONResponse(
@@ -1569,6 +1599,58 @@ def create_core_monitor_router(
             return JSONResponse(
                 status_code=502,
                 content={"ok": False, "error": msg, "detail": msg},
+                headers=no_store,
+            )
+        return JSONResponse(content=res, headers=no_store)
+
+    @router.post("/api/z1/jobs/cancel")
+    def post_z1_cancel_active_job() -> JSONResponse:
+        try:
+            res = svc.cancel_z1_job_task(None)
+        except Z1TransferRejectedError as exc:
+            msg = str(exc) or "No active upload to cancel"
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "cancelling": False, "error": msg, "detail": msg},
+                headers=no_store,
+            )
+        except KeyError as exc:
+            msg = str(exc)
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "cancelling": False, "error": msg, "detail": msg},
+                headers=no_store,
+            )
+        return JSONResponse(content=res, headers=no_store)
+
+    @router.get("/api/z1/jobs/{job_id}")
+    def get_z1_job_status(job_id: str) -> JSONResponse:
+        task = svc.get_z1_job_task(job_id)
+        if task is None:
+            msg = f"Unknown Z1 job id: {job_id}"
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "error": msg, "detail": msg},
+                headers=no_store,
+            )
+        return JSONResponse(content=task, headers=no_store)
+
+    @router.post("/api/z1/jobs/{job_id}/cancel")
+    def post_z1_cancel_job(job_id: str) -> JSONResponse:
+        try:
+            res = svc.cancel_z1_job_task(job_id)
+        except Z1TransferRejectedError as exc:
+            msg = str(exc) or "No active upload to cancel"
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "cancelling": False, "error": msg, "detail": msg},
+                headers=no_store,
+            )
+        except KeyError as exc:
+            msg = str(exc)
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "cancelling": False, "error": msg, "detail": msg},
                 headers=no_store,
             )
         return JSONResponse(content=res, headers=no_store)

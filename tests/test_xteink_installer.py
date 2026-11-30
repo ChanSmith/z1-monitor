@@ -59,8 +59,55 @@ def _reference_esp_rom_crc32_le(init_crc: int, data: bytes) -> int:
     return (~crc) & 0xFFFFFFFF
 
 
+def _make_synthetic_esp_bin(chip_id: int, board: str, *, is_crosspoint: bool) -> bytes:
+    """Create a minimal valid ESP32 app image for CI / fresh clones without gitignored dist/*.bin."""
+    buf = bytearray(210_000)
+    buf[0] = 0xE9
+    struct.pack_into("<H", buf, 12, chip_id)
+    # esp_app_desc_t at offset 0x20: magic 0xABCD5432, version @ 0x30 (32B), project_name @ 0x50 (32B)
+    struct.pack_into("<I", buf, 0x20, 0xABCD5432)
+    ver = b"2.0.0" if is_crosspoint else b"1.0.0"
+    proj = b"crosspoint-reader" if is_crosspoint else b"z1_cnc_monitor"
+    buf[0x30 : 0x30 + len(ver)] = ver
+    buf[0x50 : 0x50 + len(proj)] = proj
+    tag = f"CROSSPOINT-BOARD-V1:{board};".encode("ascii")
+    if is_crosspoint:
+        marker = b"CrossPoint version: 2.0.0\x00PluginCatalog\x00CNC Monitor\x00" + tag
+        buf[0x120 : 0x120 + len(marker)] = marker
+    else:
+        marker = b"z1_monitor.json\x00monitor/eink.bin\x00Makera Z1\x00" + tag
+        buf[0x120 : 0x120 + len(marker)] = marker
+    return bytes(buf)
+
+
+def _ensure_xteink_fw_dir(tmp_path: Path) -> tuple[Path, Path]:
+    """Return (fw_dir, dist_dir); uses real repo dist/ if prebuilt, else synthesizes CI test images."""
+    real_fw_dir = REPO_ROOT / "devices" / "xteink_firmware"
+    real_dist = real_fw_dir / "dist"
+    expected_chips = {"x4pro": 9, "x4c": 9, "x4": 5}
+    all_present = all(
+        (real_dist / f"z1_cnc_monitor_{b}.bin").is_file()
+        and (real_dist / f"crosspoint_dualboot_{b}.bin").is_file()
+        for b in expected_chips
+    )
+    if all_present:
+        return real_fw_dir, real_dist
+    synth_fw = tmp_path / "synth_xteink_firmware"
+    synth_dist = synth_fw / "dist"
+    synth_dist.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(real_fw_dir / "crosspoint_dualboot_patch.diff", synth_fw / "crosspoint_dualboot_patch.diff")
+    for b, cid in expected_chips.items():
+        (synth_dist / f"z1_cnc_monitor_{b}.bin").write_bytes(
+            _make_synthetic_esp_bin(cid, b, is_crosspoint=False)
+        )
+        (synth_dist / f"crosspoint_dualboot_{b}.bin").write_bytes(
+            _make_synthetic_esp_bin(cid, b, is_crosspoint=True)
+        )
+    return synth_fw, synth_dist
+
+
 def test_prebuilt_xteink_dualboot_binaries_exist_and_match_hardware_specs():
-    """Verify all 6 prebuilt binaries (`z1_cnc_monitor_*` + `crosspoint_dualboot_*` for `x4pro`, `x4c`, `x4`) match specs."""
+    """Verify source patch and any locally built binaries (`z1_cnc_monitor_*` + `crosspoint_dualboot_*`) match specs."""
     dist_dir = REPO_ROOT / "devices" / "xteink_firmware" / "dist"
     patch_path = REPO_ROOT / "devices" / "xteink_firmware" / "crosspoint_dualboot_patch.diff"
     assert patch_path.is_file(), f"Missing source patch: {patch_path}"
@@ -77,30 +124,30 @@ def test_prebuilt_xteink_dualboot_binaries_exist_and_match_hardware_specs():
         "x4": (5, b"CROSSPOINT-BOARD-V1:x4;"),        # ESP32-C3 chip_id == 5
     }
     for board, (expected_chip_id, expected_tag) in expected.items():
-        # 1. Z1 6-tab CNC Monitor image
+        # 1. Z1 6-tab CNC Monitor image (verified strictly when built locally)
         bin_path = dist_dir / f"z1_cnc_monitor_{board}.bin"
-        assert bin_path.is_file(), f"Missing prebuilt Z1 Monitor binary: {bin_path}"
-        raw = bin_path.read_bytes()
-        assert 200_000 < len(raw) < 0x640000, f"Unexpected {board} image size: {len(raw)}"
-        assert raw[0] == 0xE9, f"Expected ESP image magic 0xE9 in {bin_path.name}"
-        chip_id = struct.unpack_from("<H", raw, 12)[0]
-        assert chip_id == expected_chip_id, f"Expected chip_id={expected_chip_id} for {board}, got {chip_id}"
-        assert expected_tag in raw, f"Missing {expected_tag!r} in {bin_path.name}"
-        assert b"z1_monitor.json" in raw[:4096], f"Expected Z1 Monitor marker in first 4 KiB of {bin_path.name}"
+        if bin_path.is_file():
+            raw = bin_path.read_bytes()
+            assert 200_000 < len(raw) < 0x640000, f"Unexpected {board} image size: {len(raw)}"
+            assert raw[0] == 0xE9, f"Expected ESP image magic 0xE9 in {bin_path.name}"
+            chip_id = struct.unpack_from("<H", raw, 12)[0]
+            assert chip_id == expected_chip_id, f"Expected chip_id={expected_chip_id} for {board}, got {chip_id}"
+            assert expected_tag in raw, f"Missing {expected_tag!r} in {bin_path.name}"
+            assert b"z1_monitor.json" in raw[:4096], f"Expected Z1 Monitor marker in first 4 KiB of {bin_path.name}"
 
-        # 2. Pre-patched Dual-Boot CrossPoint 2.0 Reader image
+        # 2. Pre-patched Dual-Boot CrossPoint 2.0 Reader image (verified strictly when built locally)
         cp_path = dist_dir / f"crosspoint_dualboot_{board}.bin"
-        assert cp_path.is_file(), f"Missing prebuilt Dual-Boot CrossPoint binary: {cp_path}"
-        cp_raw = cp_path.read_bytes()
-        assert 200_000 < len(cp_raw) < 0x640000, f"Unexpected {cp_path.name} size: {len(cp_raw)}"
-        assert cp_raw[0] == 0xE9, f"Expected ESP image magic 0xE9 in {cp_path.name}"
-        cp_chip_id = struct.unpack_from("<H", cp_raw, 12)[0]
-        assert cp_chip_id == expected_chip_id, f"Expected chip_id={expected_chip_id} in {cp_path.name}, got {cp_chip_id}"
-        assert expected_tag in cp_raw, f"Missing {expected_tag!r} in {cp_path.name}"
-        assert b"CrossPoint version: 2.0.0" in cp_raw, f"Expected CrossPoint 2.0.0 in {cp_path.name}"
-        assert b"PluginCatalog" in cp_raw, f"Expected Plugin Hub support compiled into {cp_path.name}"
-        assert b"CNC Monitor" in cp_raw, f"Missing dual-boot switcher label in {cp_path.name}"
-        assert b"z1_monitor.json" not in cp_raw[:4096]
+        if cp_path.is_file():
+            cp_raw = cp_path.read_bytes()
+            assert 200_000 < len(cp_raw) < 0x640000, f"Unexpected {cp_path.name} size: {len(cp_raw)}"
+            assert cp_raw[0] == 0xE9, f"Expected ESP image magic 0xE9 in {cp_path.name}"
+            cp_chip_id = struct.unpack_from("<H", cp_raw, 12)[0]
+            assert cp_chip_id == expected_chip_id, f"Expected chip_id={expected_chip_id} in {cp_path.name}, got {cp_chip_id}"
+            assert expected_tag in cp_raw, f"Missing {expected_tag!r} in {cp_path.name}"
+            assert b"CrossPoint version: 2.0.0" in cp_raw, f"Expected CrossPoint 2.0.0 in {cp_path.name}"
+            assert b"PluginCatalog" in cp_raw, f"Expected Plugin Hub support compiled into {cp_path.name}"
+            assert b"CNC Monitor" in cp_raw, f"Missing dual-boot switcher label in {cp_path.name}"
+            assert b"z1_monitor.json" not in cp_raw[:4096]
 
 
 def test_otadata_crc_and_sector_layout_exact_match_with_espidf():
@@ -258,11 +305,14 @@ def test_xteink_installer_endpoints_sd_bundle_and_display_decoupling(
     """Verify `/api/monitor/xteink/*` endpoints, `sd-bundle.zip` (both firmwares + patch), `usb-ports`, and `enable_displays=False`."""
     from fastapi import FastAPI
     import z1_monitor.core.router as core_router
+    import z1_monitor.displays.xteink_eink as xteink_eink
     from z1_monitor.app import create_app
     from z1_monitor.core.service import MonitorService
     from z1_monitor.displays.xteink_eink import compute_esp_ota_select_crc, create_xteink_eink_router
 
     monkeypatch.setattr(core_router, "detect_lan_ip", lambda: "192.168.1.42")
+    fw_dir_for_test, _ = _ensure_xteink_fw_dir(tmp_path)
+    monkeypatch.setattr(xteink_eink, "XTEINK_FIRMWARE_DIR", fw_dir_for_test)
 
     # Ensure z1_monitor/core/** remains 100% device-agnostic
     for py_file in sorted((REPO_ROOT / "z1_monitor" / "core").rglob("*.py")):
@@ -601,7 +651,7 @@ def test_webserial_ui_dom_parity_zero_m6_and_node_vm_flasher(tmp_path: Path):
     assert node_bin is not None
 
     expected_crcs = {str(s): compute_esp_ota_select_crc(s) for s in (1, 2, 3, 4, 15, 0x12345678)}
-    dist_dir = REPO_ROOT / "devices" / "xteink_firmware" / "dist"
+    _, dist_dir = _ensure_xteink_fw_dir(tmp_path)
 
     node_script = r"""
 const fs = require("fs");

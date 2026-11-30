@@ -211,7 +211,7 @@ struct Canvas {
   // Smooth 4-bit (16-level) FreeType anti-aliased TrueType font renderer
   int16_t measureText(const char* s, int16_t fontPx, bool bold = false, bool mono = false) const {
     if (!s || !*s || fontPx <= 0) return 0;
-    const auto& face = smooth_fonts::pickFont(fontPx, bold, mono);
+    const auto& face = smooth_fonts::pickFace(fontPx, bold, mono);
     int32_t total = 0;
     for (const char* p = s; *p; ++p) {
       const uint8_t ch = static_cast<uint8_t>(*p);
@@ -224,7 +224,7 @@ struct Canvas {
 
   void drawText(int16_t x, int16_t y, const char* s, int16_t fontPx, uint16_t color, bool bold = false, bool mono = false) const {
     if (!s || !*s || fontPx <= 0) return;
-    const auto& face = smooth_fonts::pickFont(fontPx, bold, mono);
+    const auto& face = smooth_fonts::pickFace(fontPx, bold, mono);
     int16_t curX = x;
 
     for (const char* p = s; *p; ++p) {
@@ -267,7 +267,7 @@ struct Canvas {
 
   void drawTextCentered(z1_layout::Rect r, const char* s, int16_t fontPx, uint16_t color, bool bold = false, bool mono = false) const {
     if (!s || !*s || fontPx <= 0) return;
-    const auto& face = smooth_fonts::pickFont(fontPx, bold, mono);
+    const auto& face = smooth_fonts::pickFace(fontPx, bold, mono);
     const int16_t maxW = static_cast<int16_t>(r.width() - 8);
     const int16_t tw = measureText(s, fontPx, bold, mono);
     const int16_t ty = static_cast<int16_t>(r.y0 + (r.height() - static_cast<int16_t>(face.capHeight)) / 2);
@@ -285,7 +285,7 @@ struct Canvas {
       drawText(x, y, s, fontPx, color, bold, mono);
       return;
     }
-    const auto& face = smooth_fonts::pickFont(fontPx, bold, mono);
+    const auto& face = smooth_fonts::pickFace(fontPx, bold, mono);
     const int16_t ellW = measureText("...", fontPx, bold, mono);
     const int16_t limit = (maxW > ellW) ? static_cast<int16_t>(maxW - ellW) : maxW;
     char buf[96];
@@ -511,19 +511,26 @@ void drawHeader(const Canvas& c,
   c.fillCircle(dotCx, dotCy, dotR, dotCol);
 
   char ovBuf[32];
-  std::snprintf(ovBuf, sizeof(ovBuf), "F%d%%  S%d%%", st.feedOv, st.spindleOv);
+  uint16_t ovCol = pal.textMuted;
+  if (st.xferActive) {
+    const char* dirTag = (st.xferDir == "ul") ? "UL" : "DL";
+    std::snprintf(ovBuf, sizeof(ovBuf), "%s %d%%", dirTag, st.xferPct);
+    ovCol = (st.xferDir == "ul") ? pal.amber : pal.accent;
+  } else {
+    std::snprintf(ovBuf, sizeof(ovBuf), "F%d%%  S%d%%", st.feedOv, st.spindleOv);
+  }
   const int16_t ovFont = z1_layout::scaleFontPx(15, c.w, c.h);
   const int16_t ovRight = static_cast<int16_t>(dotCx - dotR - z1_layout::scaleX(14, c.w));
   const int16_t ovW = c.measureText(ovBuf, ovFont, true, false);
-  const int16_t ovY = static_cast<int16_t>(hdr.y0 + (hdr.height() - smooth_fonts::pickFont(ovFont, true, false).capHeight) / 2);
-  c.drawTextRight(ovRight, ovY, ovBuf, ovFont, pal.textMuted, true, false);
+  const int16_t ovY = static_cast<int16_t>(hdr.y0 + (hdr.height() - smooth_fonts::pickFace(ovFont, true, false).capHeight) / 2);
+  c.drawTextRight(ovRight, ovY, ovBuf, ovFont, ovCol, true, false);
 
   // Job title clipped cleanly between status pill and overrides
   const int16_t titleX0 = static_cast<int16_t>(pill.x1 + z1_layout::scaleX(14, c.w));
   const int16_t titleMaxW = static_cast<int16_t>((ovRight - ovW) - titleX0 - z1_layout::scaleX(14, c.w));
   const String title = st.jobTitle.isEmpty() ? String("Makera Z1 Ready") : st.jobTitle;
   const int16_t titleFont = z1_layout::scaleFontPx(17, c.w, c.h);
-  const int16_t titleY = static_cast<int16_t>(hdr.y0 + (hdr.height() - smooth_fonts::pickFont(titleFont, true, false).capHeight) / 2);
+  const int16_t titleY = static_cast<int16_t>(hdr.y0 + (hdr.height() - smooth_fonts::pickFace(titleFont, true, false).capHeight) / 2);
   c.drawTextClipped(titleX0, titleY, titleMaxW, title.c_str(), titleFont, pal.text, true, false);
 
   // Pull-down grip bar
@@ -557,20 +564,120 @@ void drawTabBar(const Canvas& c, const ThemePalette& pal, int activeTab) {
   }
 }
 
+String formatBytesCompact(uint32_t bytes) {
+  char buf[24];
+  if (bytes >= 1048576u) {
+    std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(bytes) / 1048576.0);
+  } else if (bytes >= 1024u) {
+    std::snprintf(buf, sizeof(buf), "%.0f KB", static_cast<double>(bytes) / 1024.0);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%u B", static_cast<unsigned>(bytes));
+  }
+  return String(buf);
+}
+
+const char* xferStageLabel(const z1_client::MonitorState& st) {
+  if (st.xferStage == "checking_md5") return "CHECKING MD5";
+  if (st.xferStage == "starting") return "STARTING JOB";
+  if (st.xferStage == "uploading" || st.xferDir == "ul") return "UPLOADING";
+  return "DOWNLOADING";
+}
+
+uint16_t xferAccentColor(const z1_client::MonitorState& st, const ThemePalette& pal) {
+  if (st.xferStage == "starting") return pal.emerald;
+  if (st.xferStage == "checking_md5" || st.xferStage == "uploading" || st.xferDir == "ul") {
+    return pal.amber;
+  }
+  return pal.accent;
+}
+
+void drawTransferBanner(const Canvas& c,
+                        const ThemePalette& pal,
+                        const z1_client::MonitorState& st) {
+  const auto box = z1_layout::scaleRect({18, 50, 782, 98}, c.w, c.h);
+  const uint16_t col = xferAccentColor(st, pal);
+  c.fillRoundRect(box, 8, pal.panel);
+  c.drawRect(box, col, 2);
+
+  // Direction / Stage badge pill on left
+  const char* lbl = xferStageLabel(st);
+  const int16_t pillFont = z1_layout::scaleFontPx(13, c.w, c.h);
+  const int16_t lblW = c.measureText(lbl, pillFont, true, false);
+  const int16_t pillX0 = static_cast<int16_t>(box.x0 + z1_layout::scaleX(10, c.w));
+  const int16_t pillY0 = static_cast<int16_t>(box.y0 + z1_layout::scaleY(6, c.h));
+  const int16_t pillH = z1_layout::scaleY(22, c.h);
+  const int16_t pillW = static_cast<int16_t>(lblW + z1_layout::scaleX(16, c.w));
+  const z1_layout::Rect pill{pillX0, pillY0, static_cast<int16_t>(pillX0 + pillW), static_cast<int16_t>(pillY0 + pillH)};
+  c.fillRoundRect(pill, 5, col);
+  const uint16_t pillTxtCol = (col == pal.amber) ? pal.pillTextDark : pal.pillTextLight;
+  c.drawTextCentered(pill, lbl, pillFont, pillTxtCol, true);
+
+  // Right side: pct + MB transferred/total
+  char statsBuf[48];
+  if (st.xferTotalBytes > 0u) {
+    if (st.xferTotalBytes >= 1048576u) {
+      std::snprintf(statsBuf, sizeof(statsBuf), "%d%%  %.2f / %.2f MB",
+                    st.xferPct,
+                    static_cast<double>(st.xferDoneBytes) / 1048576.0,
+                    static_cast<double>(st.xferTotalBytes) / 1048576.0);
+    } else {
+      std::snprintf(statsBuf, sizeof(statsBuf), "%d%%  %s / %s",
+                    st.xferPct,
+                    formatBytesCompact(st.xferDoneBytes).c_str(),
+                    formatBytesCompact(st.xferTotalBytes).c_str());
+    }
+  } else {
+    std::snprintf(statsBuf, sizeof(statsBuf), "%d%%", st.xferPct);
+  }
+  const int16_t infoFont = z1_layout::scaleFontPx(15, c.w, c.h);
+  const int16_t statsRight = static_cast<int16_t>(box.x1 - z1_layout::scaleX(12, c.w));
+  const int16_t statsW = c.measureText(statsBuf, infoFont, true, true);
+  const int16_t textY = static_cast<int16_t>(
+      pillY0 + (pillH - static_cast<int16_t>(smooth_fonts::pickFace(infoFont, true, true).capHeight)) / 2);
+  c.drawTextRight(statsRight, textY, statsBuf, infoFont, col, true, true);
+
+  // Filename clipped cleanly between pill and stats
+  const int16_t fileX0 = static_cast<int16_t>(pill.x1 + z1_layout::scaleX(10, c.w));
+  const int16_t fileMaxW = static_cast<int16_t>((statsRight - statsW) - fileX0 - z1_layout::scaleX(10, c.w));
+  const String fname = st.xferFile.isEmpty() ? String("SD Card Transfer") : st.xferFile;
+  c.drawTextClipped(fileX0, textY, fileMaxW, fname.c_str(), infoFont, pal.text, false, false);
+
+  // Crisp progress bar along bottom of banner
+  const z1_layout::Rect bar{
+      static_cast<int16_t>(box.x0 + z1_layout::scaleX(10, c.w)),
+      static_cast<int16_t>(box.y1 - z1_layout::scaleY(13, c.h)),
+      static_cast<int16_t>(box.x1 - z1_layout::scaleX(10, c.w)),
+      static_cast<int16_t>(box.y1 - z1_layout::scaleY(5, c.h)),
+  };
+  c.fillRoundRect(bar, 4, pal.panelAlt);
+  const int pctClamped = std::max(0, std::min(100, st.xferPct));
+  const int16_t fillW = static_cast<int16_t>((static_cast<int32_t>(bar.width()) * pctClamped) / 100);
+  if (fillW > 2) {
+    c.fillRoundRect({bar.x0, bar.y0, static_cast<int16_t>(bar.x0 + fillW), bar.y1}, 4, col);
+  }
+}
+
 void drawOverviewTab(const Canvas& c,
                      const ThemePalette& pal,
                      const z1_client::MonitorState& st,
                      uint32_t nowMs) {
+  const bool showXfer = st.xferActive;
+  if (showXfer) {
+    drawTransferBanner(c, pal, st);
+  }
+
   // Hero card
-  const auto hero = z1_layout::scaleRect({18, 58, 782, 206}, c.w, c.h);
+  const auto hero = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{18, 106, 782, 224} : z1_layout::Rect{18, 58, 782, 206},
+      c.w, c.h);
   c.fillRoundRect(hero, 10, pal.panel);
   c.drawRect(hero, pal.border, 1);
 
   char pctBuf[16];
   std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", st.pct);
-  const int16_t pctFont = z1_layout::scaleFontPx(54, c.w, c.h);
+  const int16_t pctFont = z1_layout::scaleFontPx(showXfer ? 44 : 54, c.w, c.h);
   c.drawText(static_cast<int16_t>(hero.x0 + z1_layout::scaleX(22, c.w)),
-             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(24, c.h)),
+             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(showXfer ? 16 : 24, c.h)),
              pctBuf,
              pctFont,
              pal.text,
@@ -581,9 +688,9 @@ void drawOverviewTab(const Canvas& c,
   const int16_t rightX = static_cast<int16_t>(hero.x0 + z1_layout::scaleX(260, c.w));
   const String remStr = String("REM ") + z1_client::formatDuration(st.remSec);
   c.drawText(rightX,
-             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(20, c.h)),
+             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(showXfer ? 14 : 20, c.h)),
              remStr.c_str(),
-             z1_layout::scaleFontPx(28, c.w, c.h),
+             z1_layout::scaleFontPx(showXfer ? 24 : 28, c.w, c.h),
              pal.accent,
              true);
 
@@ -592,14 +699,16 @@ void drawOverviewTab(const Canvas& c,
     finStr = String("FINISH ") + z1_client::formatWallClock(z1_client::currentEpochSec(nowMs) + st.remSec);
   }
   c.drawText(rightX,
-             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(60, c.h)),
+             static_cast<int16_t>(hero.y0 + z1_layout::scaleY(showXfer ? 48 : 60, c.h)),
              finStr.c_str(),
-             z1_layout::scaleFontPx(18, c.w, c.h),
+             z1_layout::scaleFontPx(showXfer ? 16 : 18, c.w, c.h),
              pal.textMuted,
              false);
 
   // Progress bar
-  const auto pBar = z1_layout::scaleRect({40, 152, 760, 184}, c.w, c.h);
+  const auto pBar = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{40, 184, 760, 210} : z1_layout::Rect{40, 152, 760, 184},
+      c.w, c.h);
   c.fillRoundRect(pBar, 8, pal.panelAlt);
   const int16_t fillW = static_cast<int16_t>((static_cast<int32_t>(pBar.width()) * st.pct) / 100);
   if (fillW > 2) {
@@ -609,8 +718,12 @@ void drawOverviewTab(const Canvas& c,
   }
 
   // Middle info cards: Active Tool + Operation (left) and Tool Swap Status (right)
-  const auto leftCard = z1_layout::scaleRect({18, 220, 444, 344}, c.w, c.h);
-  const auto rightCard = z1_layout::scaleRect({460, 220, 782, 344}, c.w, c.h);
+  const auto leftCard = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{18, 232, 444, 348} : z1_layout::Rect{18, 220, 444, 344},
+      c.w, c.h);
+  const auto rightCard = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{460, 232, 782, 348} : z1_layout::Rect{460, 220, 782, 344},
+      c.w, c.h);
   c.fillRoundRect(leftCard, 10, pal.panel);
   c.drawRect(leftCard, pal.border, 1);
   c.fillRoundRect(rightCard, 10, st.tcWait ? pal.amber : pal.panel);
@@ -685,28 +798,39 @@ void drawClockTab(const Canvas& c,
                   const ThemePalette& pal,
                   const z1_client::MonitorState& st,
                   uint32_t nowMs) {
-  const auto mainCard = z1_layout::scaleRect({18, 58, 782, 266}, c.w, c.h);
+  const bool showXfer = st.xferActive;
+  if (showXfer) {
+    drawTransferBanner(c, pal, st);
+  }
+
+  const auto mainCard = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{18, 106, 782, 274} : z1_layout::Rect{18, 58, 782, 266},
+      c.w, c.h);
   c.fillRoundRect(mainCard, 12, pal.panel);
   c.drawRect(mainCard, pal.border, 1);
 
   const int16_t lblFont = z1_layout::scaleFontPx(15, c.w, c.h);
-  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + 14), mainCard.x1, static_cast<int16_t>(mainCard.y0 + 38)},
+  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + (showXfer ? 10 : 14)), mainCard.x1, static_cast<int16_t>(mainCard.y0 + (showXfer ? 32 : 38))},
                      "ESTIMATED TIME REMAINING", lblFont, pal.textMuted, true);
 
   const String remStr = z1_client::formatDuration(st.remSec);
-  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + 48), mainCard.x1, static_cast<int16_t>(mainCard.y0 + 148)},
-                     remStr.c_str(), z1_layout::scaleFontPx(78, c.w, c.h), pal.accent, true, true);
+  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + (showXfer ? 36 : 48)), mainCard.x1, static_cast<int16_t>(mainCard.y0 + (showXfer ? 116 : 148))},
+                     remStr.c_str(), z1_layout::scaleFontPx(showXfer ? 62 : 78, c.w, c.h), pal.accent, true, true);
 
   String finStr = "FINISH --:--";
   if (z1_client::hasWallClock() && st.remSec > 0) {
     finStr = String("FINISH AT ") + z1_client::formatWallClock(z1_client::currentEpochSec(nowMs) + st.remSec);
   }
-  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + 156), mainCard.x1, static_cast<int16_t>(mainCard.y0 + 196)},
-                     finStr.c_str(), z1_layout::scaleFontPx(26, c.w, c.h), pal.text, true);
+  c.drawTextCentered({mainCard.x0, static_cast<int16_t>(mainCard.y0 + (showXfer ? 124 : 156)), mainCard.x1, static_cast<int16_t>(mainCard.y0 + (showXfer ? 158 : 196))},
+                     finStr.c_str(), z1_layout::scaleFontPx(showXfer ? 22 : 26, c.w, c.h), pal.text, true);
 
   // Bottom two cards: Current Clock + Elapsed | Next Tool Swap
-  const auto leftBox = z1_layout::scaleRect({18, 282, 392, 422}, c.w, c.h);
-  const auto rightBox = z1_layout::scaleRect({408, 282, 782, 422}, c.w, c.h);
+  const auto leftBox = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{18, 286, 392, 422} : z1_layout::Rect{18, 282, 392, 422},
+      c.w, c.h);
+  const auto rightBox = z1_layout::scaleRect(
+      showXfer ? z1_layout::Rect{408, 286, 782, 422} : z1_layout::Rect{408, 282, 782, 422},
+      c.w, c.h);
   c.fillRoundRect(leftBox, 10, pal.panel);
   c.drawRect(leftBox, pal.border, 1);
   c.fillRoundRect(rightBox, 10, st.tcWait ? pal.amber : pal.panel);
@@ -1116,7 +1240,7 @@ void drawKeypadOverlay(const Canvas& c,
   String shown = ctx.keypadText.isEmpty() ? String("0") : ctx.keypadText;
   shown += " mm";
   const int16_t valFont = z1_layout::scaleFontPx(28, c.w, c.h);
-  const int16_t valCap = smooth_fonts::pickFont(valFont, true, true).capHeight;
+  const int16_t valCap = smooth_fonts::pickFace(valFont, true, true).capHeight;
   c.drawTextRight(static_cast<int16_t>(dispR.x1 - 14),
                   static_cast<int16_t>(dispR.y0 + (dispR.height() - valCap) / 2),
                   shown.c_str(), valFont, pal.text, true, true);
@@ -1631,7 +1755,7 @@ void drawSettingsDropdown(const Canvas& c,
       c.drawText(sx, static_cast<int16_t>(sy0 + 4), title, lblFont, pal.text, true);
       c.drawText(sx, static_cast<int16_t>(sy0 + 22), hint, hintFont, pal.textMuted, false);
     } else {
-      const int16_t capH = smooth_fonts::pickFont(lblFont, true, false).capHeight;
+      const int16_t capH = smooth_fonts::pickFace(lblFont, true, false).capHeight;
       c.drawText(sx, static_cast<int16_t>(sy0 + (sy1 - sy0 - capH) / 2), title, lblFont, pal.text, true);
     }
   };

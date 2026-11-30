@@ -71,6 +71,14 @@ struct UiSnapshot {
     int tcLeft = 0;
     String tcFinishWallStr;
 
+    bool xferActive = false;
+    String xferDirection;   // "upload" | "download"
+    String xferStage;       // "uploading" | "downloading" | "checking_md5" | "starting"
+    String xferFilename;
+    float xferPct = 0.0f;
+    uint32_t xferBytesDone = 0;
+    uint32_t xferBytesTotal = 0;
+
     std::vector<ToolStageView> tools;
     std::vector<TimelineSegView> segments;
 };

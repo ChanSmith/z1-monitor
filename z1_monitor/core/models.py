@@ -787,28 +787,41 @@ class CompanionLinks:
 @dataclass
 class SdTransferProgress:
     active: bool = False
+    direction: str = "download"  # "download" | "upload"
+    stage: str = ""  # "", "downloading", "checking_md5", "uploading", "starting"
     filename: Optional[str] = None
     done_blocks: int = 0
     total_blocks: int = 0
     bytes_downloaded: int = 0
+    bytes_total: int = 0
     pct: float = 0.0
     attempt: int = 1
     max_attempts: int = 3
     retries: int = 0
     sd_path: Optional[str] = None
+    job_id: Optional[str] = None
+    cancelable: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        direction = "upload" if str(self.direction or "").lower() == "upload" else "download"
+        bytes_done = int(self.bytes_downloaded)
         return {
             "active": bool(self.active),
+            "direction": direction,
+            "stage": str(self.stage or ""),
             "filename": self.filename,
             "sd_path": self.sd_path,
             "done_blocks": int(self.done_blocks),
             "total_blocks": int(self.total_blocks),
-            "bytes_downloaded": int(self.bytes_downloaded),
+            "bytes_downloaded": bytes_done,
+            "bytes_transferred": bytes_done,
+            "bytes_total": int(self.bytes_total),
             "pct": round(float(self.pct), 1),
             "attempt": int(self.attempt),
             "max_attempts": int(self.max_attempts),
             "retries": int(self.retries),
+            "job_id": self.job_id,
+            "cancelable": bool(self.cancelable),
         }
 
     @classmethod
@@ -817,17 +830,27 @@ class SdTransferProgress:
             return cls()
         raw_attempt = data.get("attempt")
         raw_max_attempts = data.get("max_attempts")
+        raw_dir = str(data.get("direction") or "download").strip().lower()
+        direction = "upload" if raw_dir == "upload" else "download"
+        raw_bytes = data.get("bytes_downloaded")
+        if raw_bytes is None:
+            raw_bytes = data.get("bytes_transferred")
         return cls(
             active=bool(data.get("active", False)),
+            direction=direction,
+            stage=str(data.get("stage") or ""),
             filename=_opt_str(data.get("filename")),
             done_blocks=max(0, int(data.get("done_blocks") or 0)),
             total_blocks=max(0, int(data.get("total_blocks") or 0)),
-            bytes_downloaded=max(0, int(data.get("bytes_downloaded") or 0)),
+            bytes_downloaded=max(0, int(raw_bytes or 0)),
+            bytes_total=max(0, int(data.get("bytes_total") or 0)),
             pct=max(0.0, min(100.0, float(data.get("pct") or 0.0))),
             attempt=max(1, int(raw_attempt)) if raw_attempt is not None else 1,
             max_attempts=max(1, int(raw_max_attempts)) if raw_max_attempts is not None else 3,
             retries=max(0, int(data.get("retries") or 0)),
             sd_path=_opt_str(data.get("sd_path")),
+            job_id=_opt_str(data.get("job_id")),
+            cancelable=bool(data.get("cancelable", False)),
         )
 
     @classmethod

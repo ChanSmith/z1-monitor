@@ -48,6 +48,7 @@ from .models import (
     ToolStageProgress,
 )
 from .protocol import (
+    FILE_BLOCK_BYTES,
     OVERRIDE_STEP_PCT,
     DiscoveredMachine,
     MakeraZ1TcpMonitorClient,
@@ -55,12 +56,19 @@ from .protocol import (
     ProgressReply,
     Z1DiscoveryScanner,
     Z1Telemetry,
+    Z1TransferCancelledError,
     Z1TransferError,
     Z1TransferRejectedError,
     clamp_override_pct,
     normalize_sd_gcode_path,
 )
-from .timeline import JobTimeline, TimelineSegment, clean_job_title, parse_nc_timeline
+from .timeline import (
+    WIRELESS_PROBE_TOOL_NAME,
+    JobTimeline,
+    TimelineSegment,
+    clean_job_title,
+    parse_nc_timeline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -424,9 +432,9 @@ class _BigChangeDigest:
 
     @property
     def effective_target_tool(self) -> int:
-        if self.next_tool_number > 0:
+        if self.next_tool_number >= 0:
             return self.next_tool_number
-        if self.raw_target_tool > 0:
+        if self.raw_target_tool >= 0:
             return self.raw_target_tool
         return -1
 
@@ -618,6 +626,10 @@ class MonitorService:
         self._live_sd_from_tracker: bool = False
         self._live_est_sec: Optional[float] = None
         self._sd_transfer_progress: SdTransferProgress = SdTransferProgress()
+        self._z1_job_submit_lock = threading.Lock()
+        self._z1_job_tasks: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._z1_active_job_id: Optional[str] = None
+        self._z1_active_cancel_evt: Optional[threading.Event] = None
         self._auto_sd_inflight: bool = False
         self._auto_sd_rejected: set[Tuple[str, str]] = set()
         self._auto_sd_failures: Dict[str, Tuple[int, float]] = {}
@@ -983,7 +995,7 @@ class MonitorService:
         state_low = state.lower()
         raw_target_tool = (
             int(raw_target_opt)
-            if (raw_target_opt is not None and int(raw_target_opt) > 0)
+            if (raw_target_opt is not None and int(raw_target_opt) >= 0)
             else -1
         )
         live_unmatched_sd = (
@@ -1040,7 +1052,7 @@ class MonitorService:
             if state_low == "tool":
                 waiting_tool = True
                 cur_seg = tl.segments[cur_seg_idx] if tl.segments else None
-                if raw_target_tool > 0:
+                if raw_target_tool >= 0:
                     ntc_num = raw_target_tool
                 elif (
                     cur_seg is not None
@@ -2252,11 +2264,14 @@ class MonitorService:
                     with self._lock:
                         self._sd_transfer_progress = SdTransferProgress(
                             active=True,
+                            direction="download",
+                            stage="downloading",
                             filename=clean_name,
                             sd_path=norm_sd_path,
                             done_blocks=int(done_blocks),
                             total_blocks=int(total_blocks),
                             bytes_downloaded=int(bytes_rx),
+                            bytes_total=int(known_sz or (int(total_blocks) * FILE_BLOCK_BYTES if total_blocks > 0 else 0)),
                             pct=pct_val,
                             attempt=int(attempt),
                             max_attempts=1,
@@ -2786,11 +2801,14 @@ class MonitorService:
             with self._lock:
                 self._sd_transfer_progress = SdTransferProgress(
                     active=True,
+                    direction="download",
+                    stage="downloading",
                     filename=clean_name,
                     sd_path=sd_path,
                     done_blocks=0,
                     total_blocks=0,
                     bytes_downloaded=0,
+                    bytes_total=0,
                     pct=0.0,
                     attempt=1,
                     max_attempts=max_dl_attempts,
@@ -2813,11 +2831,14 @@ class MonitorService:
                 with self._lock:
                     self._sd_transfer_progress = SdTransferProgress(
                         active=True,
+                        direction="download",
+                        stage="downloading",
                         filename=clean_name,
                         sd_path=sd_path,
                         done_blocks=int(done_blocks),
                         total_blocks=int(total_blocks),
                         bytes_downloaded=int(bytes_rx),
+                        bytes_total=int(total_blocks) * FILE_BLOCK_BYTES if total_blocks > 0 else 0,
                         pct=pct_val,
                         attempt=int(attempt),
                         max_attempts=max_dl_attempts,
@@ -2957,11 +2978,14 @@ class MonitorService:
             if is_live_conn:
                 self._sd_transfer_progress = SdTransferProgress(
                     active=True,
+                    direction="download",
+                    stage="downloading",
                     filename=clean_basename,
                     sd_path=norm_path,
                     done_blocks=0,
                     total_blocks=0,
                     bytes_downloaded=0,
+                    bytes_total=0,
                     pct=0.0,
                     attempt=1,
                     max_attempts=3,
@@ -3770,31 +3794,22 @@ class MonitorService:
                 "current_file": current_file,
             }
 
-    def submit_z1_job(
+    def _validate_z1_job_args(
         self,
         *,
         filename: str,
         content: bytes | str,
-        auto_z_probe: bool = True,
-        xmin: float = 0.0,
-        ymin: float = 0.0,
-        z_probe_offset_x: float = 0.0,
-        z_probe_offset_y: float = 0.0,
-        auto_blow: bool = True,
-        auto_blow_power: Optional[int] = None,
-        start: bool = True,
-    ) -> Dict[str, Any]:
-        """
-        Upload an unmodified `.nc` job to Makera Z1 `/sd/gcodes/<filename>` (skipping
-        upload if remote MD5 matches) and optionally start it with:
-          1. `M331.1` / `M331.1 S<power>` / `M332.1` (Auto-Blow)
-          2. `buffer M495 X<xmin>Y<ymin>O<ox>F<oy>` (optional Auto Z-Probe)
-          3. `play /sd/gcodes/<filename>`
-        Guards that Z1 is connected and strictly `Idle`.
-        """
+        xmin: float,
+        ymin: float,
+        z_probe_offset_x: float,
+        z_probe_offset_y: float,
+        auto_blow_power: Optional[int],
+    ) -> Tuple[str, str, bytes, Optional[int]]:
         raw_base = os.path.basename(str(filename or "").replace("\\", "/")).strip()
         clean_name, remote_path = normalize_sd_gcode_path(raw_base, default_dir="/sd/gcodes")
-        raw_bytes = bytes(content) if isinstance(content, (bytes, bytearray, memoryview)) else str(content).encode("utf-8")
+        raw_bytes = (
+            bytes(content) if isinstance(content, (bytes, bytearray, memoryview)) else str(content).encode("utf-8")
+        )
         if not raw_bytes:
             raise ValueError("Uploaded .nc file is empty")
 
@@ -3816,65 +3831,512 @@ class MonitorService:
             if pwr_int < 0 or pwr_int > 100:
                 raise ValueError(f"auto_blow_power must be between 0 and 100 (got {pwr_int})")
 
-        def _require_connected_idle() -> None:
+        return clean_name, remote_path, raw_bytes, pwr_int
+
+    def _require_z1_connected_idle(self) -> None:
+        with self._lock:
+            if not (self._live_mode and self.tcp_client.connected):
+                raise Z1TransferRejectedError("Makera Z1 is not connected")
+            cur_state = str(getattr(self._live_telem, "state", "") or "").strip() or "Unknown"
+            if cur_state.lower() != "idle":
+                raise Z1TransferRejectedError(
+                    f"Makera Z1 must be Idle to submit/start a job (current state: {cur_state})"
+                )
+
+    def _run_z1_job_submission(
+        self,
+        *,
+        clean_name: str,
+        remote_path: str,
+        raw_bytes: bytes,
+        auto_z_probe: bool,
+        xmin: float,
+        ymin: float,
+        z_probe_offset_x: float,
+        z_probe_offset_y: float,
+        auto_blow: bool,
+        pwr_int: Optional[int],
+        start: bool,
+        job_id: str,
+        cancel_event: threading.Event,
+        on_task_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        total_bytes = len(raw_bytes)
+        total_blocks_est = math.ceil(total_bytes / FILE_BLOCK_BYTES) if total_bytes else 0
+        last_notify_mono = 0.0
+        last_notify_pct = -10.0
+
+        def _set_xfer(
+            *,
+            active: bool,
+            stage: str,
+            done_blocks: int = 0,
+            total_blocks: int = total_blocks_est,
+            bytes_done: int = 0,
+            pct: float = 0.0,
+            cancelable: bool = True,
+            force_notify: bool = False,
+        ) -> None:
+            nonlocal last_notify_mono, last_notify_pct
+            now_m = time.monotonic()
             with self._lock:
-                if not (self._live_mode and self.tcp_client.connected):
-                    raise Z1TransferRejectedError("Makera Z1 is not connected")
-                cur_state = str(getattr(self._live_telem, "state", "") or "").strip() or "Unknown"
-                if cur_state.lower() != "idle":
-                    raise Z1TransferRejectedError(
-                        f"Makera Z1 must be Idle to submit/start a job (current state: {cur_state})"
+                self._sd_transfer_progress = SdTransferProgress(
+                    active=active,
+                    direction="upload",
+                    stage=stage,
+                    filename=clean_name,
+                    sd_path=remote_path,
+                    done_blocks=int(done_blocks),
+                    total_blocks=int(total_blocks),
+                    bytes_downloaded=int(bytes_done),
+                    bytes_total=int(total_bytes),
+                    pct=round(float(pct), 1),
+                    attempt=1,
+                    max_attempts=1,
+                    retries=0,
+                    job_id=job_id if active else None,
+                    cancelable=bool(cancelable and active),
+                )
+            if on_task_update is not None:
+                on_task_update(
+                    {
+                        "stage": stage,
+                        "blocks_done": int(done_blocks),
+                        "blocks_total": int(total_blocks),
+                        "bytes_sent": int(bytes_done),
+                        "bytes_total": int(total_bytes),
+                        "pct": round(float(pct), 1),
+                        "cancelable": bool(cancelable and active),
+                    }
+                )
+            if force_notify or (now_m - last_notify_mono) >= 0.35 or abs(float(pct) - last_notify_pct) >= 2.0:
+                last_notify_mono = now_m
+                last_notify_pct = float(pct)
+                self._notify_listeners()
+
+        try:
+            self._require_z1_connected_idle()
+
+            if cancel_event.is_set():
+                raise Z1TransferCancelledError("Upload cancelled")
+
+            _set_xfer(active=True, stage="checking_md5", done_blocks=0, bytes_done=0, pct=0.0, cancelable=True, force_notify=True)
+            local_md5 = hashlib.md5(raw_bytes).hexdigest().lower()
+            remote_md5 = self.tcp_client.get_sd_file_md5(remote_path, cancel_event=cancel_event)
+
+            if cancel_event.is_set():
+                raise Z1TransferCancelledError("Upload cancelled")
+
+            if remote_md5 is not None and remote_md5 == local_md5:
+                uploaded = False
+                _set_xfer(
+                    active=True,
+                    stage="starting" if start else "completed",
+                    done_blocks=total_blocks_est,
+                    total_blocks=total_blocks_est,
+                    bytes_done=total_bytes,
+                    pct=100.0,
+                    cancelable=False,
+                    force_notify=True,
+                )
+            else:
+                _set_xfer(active=True, stage="uploading", done_blocks=0, bytes_done=0, pct=0.0, cancelable=True, force_notify=True)
+
+                def _on_upload_progress(seq: int, total_blks: int, bytes_sent: int) -> None:
+                    pct_val = (
+                        min(100.0, max(0.0, (float(bytes_sent) / float(total_bytes)) * 100.0))
+                        if total_bytes > 0
+                        else (min(100.0, max(0.0, (float(seq) / float(total_blks)) * 100.0)) if total_blks > 0 else 0.0)
+                    )
+                    _set_xfer(
+                        active=True,
+                        stage="uploading",
+                        done_blocks=seq,
+                        total_blocks=total_blks,
+                        bytes_done=bytes_sent,
+                        pct=pct_val,
+                        cancelable=True,
+                        force_notify=(seq == 0 or seq >= total_blks),
                     )
 
-        _require_connected_idle()
+                self.tcp_client.upload_sd_file(
+                    remote_path,
+                    raw_bytes,
+                    on_progress=_on_upload_progress,
+                    cancel_event=cancel_event,
+                )
+                uploaded = True
 
-        local_md5 = hashlib.md5(raw_bytes).hexdigest().lower()
-        remote_md5 = self.tcp_client.get_sd_file_md5(remote_path)
-        if remote_md5 is not None and remote_md5 == local_md5:
-            uploaded = False
-        else:
-            self.tcp_client.upload_sd_file(remote_path, raw_bytes)
-            uploaded = True
+            if cancel_event.is_set():
+                raise Z1TransferCancelledError("Upload cancelled")
 
-        # Pair the exact unmodified `.nc` timeline locally in z1-monitor immediately
-        try:
-            self.register_gcode_with_meta(
-                filename=clean_name,
-                content=raw_bytes,
-                source="z1_upload",
-                select=True,
-                persist=True,
-                force_select=True,
-            )
-        except Exception as exc:
-            logger.warning("Local timeline registration failed after upload of %s: %s", clean_name, exc)
+            # Pair the exact unmodified `.nc` timeline locally in z1-monitor immediately
+            try:
+                self.register_gcode_with_meta(
+                    filename=clean_name,
+                    content=raw_bytes,
+                    source="z1_upload",
+                    select=True,
+                    persist=True,
+                    force_select=True,
+                )
+            except Exception as exc:
+                logger.warning("Local timeline registration failed after upload of %s: %s", clean_name, exc)
 
-        started = False
-        if start:
-            _require_connected_idle()
-            self.tcp_client.start_sd_job(
-                remote_path,
-                auto_blow=bool(auto_blow),
-                auto_blow_power=pwr_int,
-                auto_z_probe=bool(auto_z_probe),
-                xmin=float(xmin),
-                ymin=float(ymin),
-                z_probe_offset_x=float(z_probe_offset_x),
-                z_probe_offset_y=float(z_probe_offset_y),
-            )
-            started = True
+            started = False
+            if start:
+                _set_xfer(
+                    active=True,
+                    stage="starting",
+                    done_blocks=total_blocks_est,
+                    total_blocks=total_blocks_est,
+                    bytes_done=total_bytes,
+                    pct=100.0,
+                    cancelable=False,
+                    force_notify=True,
+                )
+                self._require_z1_connected_idle()
+                self.tcp_client.start_sd_job(
+                    remote_path,
+                    auto_blow=bool(auto_blow),
+                    auto_blow_power=pwr_int,
+                    auto_z_probe=bool(auto_z_probe),
+                    xmin=float(xmin),
+                    ymin=float(ymin),
+                    z_probe_offset_x=float(z_probe_offset_x),
+                    z_probe_offset_y=float(z_probe_offset_y),
+                )
+                started = True
+                with self._lock:
+                    self._live_sd_filename = clean_name
+                    self._live_telem.blowing_mode = bool(auto_blow)
+                self._notify_evt.set()
+
+            return {
+                "ok": True,
+                "remote_path": remote_path,
+                "filename": clean_name,
+                "uploaded": uploaded,
+                "skipped_md5": not uploaded,
+                "started": started,
+            }
+        finally:
             with self._lock:
-                self._live_sd_filename = clean_name
-                self._live_telem.blowing_mode = bool(auto_blow)
+                if self._sd_transfer_progress.active and self._sd_transfer_progress.direction == "upload":
+                    prev_p = self._sd_transfer_progress
+                    self._sd_transfer_progress = SdTransferProgress(
+                        active=False,
+                        direction="upload",
+                        stage="",
+                        filename=prev_p.filename,
+                        sd_path=prev_p.sd_path,
+                        done_blocks=prev_p.done_blocks,
+                        total_blocks=prev_p.total_blocks,
+                        bytes_downloaded=prev_p.bytes_downloaded,
+                        bytes_total=prev_p.bytes_total,
+                        pct=prev_p.pct,
+                        attempt=prev_p.attempt,
+                        max_attempts=prev_p.max_attempts,
+                        retries=prev_p.retries,
+                        job_id=None,
+                        cancelable=False,
+                    )
+                if self._z1_active_job_id == job_id:
+                    self._z1_active_job_id = None
+                    self._z1_active_cancel_evt = None
             self._notify_listeners()
-            self._notify_evt.set()
 
-        return {
+    def submit_z1_job(
+        self,
+        *,
+        filename: str,
+        content: bytes | str,
+        auto_z_probe: bool = True,
+        xmin: float = 0.0,
+        ymin: float = 0.0,
+        z_probe_offset_x: float = 0.0,
+        z_probe_offset_y: float = 0.0,
+        auto_blow: bool = True,
+        auto_blow_power: Optional[int] = None,
+        start: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Synchronously upload an unmodified `.nc` job to Makera Z1 `/sd/gcodes/<filename>`
+        (skipping upload if remote MD5 matches) and optionally start it with:
+          1. `M331.1` / `M331.1 S<power>` / `M332.1` (Auto-Blow)
+          2. `buffer M495 X<xmin>Y<ymin>O<ox>F<oy>` (optional Auto Z-Probe)
+          3. `play /sd/gcodes/<filename>`
+        Guards that Z1 is connected, strictly `Idle`, and no other upload is active.
+        """
+        clean_name, remote_path, raw_bytes, pwr_int = self._validate_z1_job_args(
+            filename=filename,
+            content=content,
+            xmin=xmin,
+            ymin=ymin,
+            z_probe_offset_x=z_probe_offset_x,
+            z_probe_offset_y=z_probe_offset_y,
+            auto_blow_power=auto_blow_power,
+        )
+        self._require_z1_connected_idle()
+
+        if not self._z1_job_submit_lock.acquire(blocking=False):
+            raise Z1TransferRejectedError("Another job upload is already in progress on Makera Z1")
+
+        job_id = secrets.token_hex(8)
+        cancel_evt = threading.Event()
+        with self._lock:
+            self._z1_active_job_id = job_id
+            self._z1_active_cancel_evt = cancel_evt
+        try:
+            return self._run_z1_job_submission(
+                clean_name=clean_name,
+                remote_path=remote_path,
+                raw_bytes=raw_bytes,
+                auto_z_probe=auto_z_probe,
+                xmin=xmin,
+                ymin=ymin,
+                z_probe_offset_x=z_probe_offset_x,
+                z_probe_offset_y=z_probe_offset_y,
+                auto_blow=auto_blow,
+                pwr_int=pwr_int,
+                start=start,
+                job_id=job_id,
+                cancel_event=cancel_evt,
+            )
+        finally:
+            self._z1_job_submit_lock.release()
+
+    def start_z1_job_async(
+        self,
+        *,
+        filename: str,
+        content: bytes | str,
+        auto_z_probe: bool = True,
+        xmin: float = 0.0,
+        ymin: float = 0.0,
+        z_probe_offset_x: float = 0.0,
+        z_probe_offset_y: float = 0.0,
+        auto_blow: bool = True,
+        auto_blow_power: Optional[int] = None,
+        start: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Start an asynchronous Makera Z1 job upload (+ optional start) in a background thread.
+        Returns immediately with a `job_id` for polling via `get_z1_job_task(job_id)` and
+        cancellation via `cancel_z1_job_task(job_id)`.
+        """
+        clean_name, remote_path, raw_bytes, pwr_int = self._validate_z1_job_args(
+            filename=filename,
+            content=content,
+            xmin=xmin,
+            ymin=ymin,
+            z_probe_offset_x=z_probe_offset_x,
+            z_probe_offset_y=z_probe_offset_y,
+            auto_blow_power=auto_blow_power,
+        )
+        self._require_z1_connected_idle()
+
+        if not self._z1_job_submit_lock.acquire(blocking=False):
+            raise Z1TransferRejectedError("Another job upload is already in progress on Makera Z1")
+
+        job_id = secrets.token_hex(8)
+        cancel_evt = threading.Event()
+        total_bytes = len(raw_bytes)
+        total_blocks = math.ceil(total_bytes / FILE_BLOCK_BYTES) if total_bytes else 0
+        now_ts = time.time()
+        initial_task: Dict[str, Any] = {
             "ok": True,
+            "job_id": job_id,
+            "status": "checking_md5",
+            "stage": "checking_md5",
+            "filename": clean_name,
             "remote_path": remote_path,
-            "uploaded": uploaded,
-            "started": started,
+            "bytes_sent": 0,
+            "bytes_total": total_bytes,
+            "blocks_done": 0,
+            "blocks_total": total_blocks,
+            "pct": 0.0,
+            "uploaded": False,
+            "skipped_md5": False,
+            "started": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancelable": True,
+            "error": None,
+            "status_code": None,
+            "created_at": now_ts,
+            "updated_at": now_ts,
         }
+
+        with self._lock:
+            self._z1_active_job_id = job_id
+            self._z1_active_cancel_evt = cancel_evt
+            self._z1_job_tasks[job_id] = dict(initial_task)
+            while len(self._z1_job_tasks) > 25:
+                oldest_id = next(iter(self._z1_job_tasks))
+                if oldest_id == job_id:
+                    break
+                self._z1_job_tasks.pop(oldest_id, None)
+
+        def _update_task(patch: Dict[str, Any]) -> None:
+            with self._lock:
+                task = self._z1_job_tasks.get(job_id)
+                if task is None:
+                    return
+                task.update(patch)
+                stage = str(patch.get("stage") or task.get("stage") or "")
+                if task.get("status") not in ("completed", "cancelled", "failed") and stage in (
+                    "checking_md5",
+                    "uploading",
+                    "starting",
+                ):
+                    task["status"] = stage
+                task["updated_at"] = time.time()
+
+        def _worker() -> None:
+            try:
+                res = self._run_z1_job_submission(
+                    clean_name=clean_name,
+                    remote_path=remote_path,
+                    raw_bytes=raw_bytes,
+                    auto_z_probe=auto_z_probe,
+                    xmin=xmin,
+                    ymin=ymin,
+                    z_probe_offset_x=z_probe_offset_x,
+                    z_probe_offset_y=z_probe_offset_y,
+                    auto_blow=auto_blow,
+                    pwr_int=pwr_int,
+                    start=start,
+                    job_id=job_id,
+                    cancel_event=cancel_evt,
+                    on_task_update=_update_task,
+                )
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": True,
+                                "status": "completed",
+                                "stage": "completed",
+                                "pct": 100.0,
+                                "bytes_sent": total_bytes,
+                                "blocks_done": total_blocks,
+                                "uploaded": bool(res.get("uploaded", False)),
+                                "skipped_md5": bool(res.get("skipped_md5", not res.get("uploaded", False))),
+                                "started": bool(res.get("started", False)),
+                                "cancelled": False,
+                                "cancelable": False,
+                                "error": None,
+                                "status_code": 200,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Z1TransferCancelledError as exc:
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": False,
+                                "status": "cancelled",
+                                "stage": "cancelled",
+                                "cancelled": True,
+                                "cancelable": False,
+                                "error": str(exc) or "Upload cancelled",
+                                "status_code": 499,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Z1TransferRejectedError as exc:
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": False,
+                                "status": "failed",
+                                "stage": "failed",
+                                "cancelable": False,
+                                "error": str(exc) or "Makera Z1 rejected job submission",
+                                "status_code": 409,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Z1TransferError as exc:
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": False,
+                                "status": "failed",
+                                "stage": "failed",
+                                "cancelable": False,
+                                "error": str(exc) or "Makera Z1 transfer failed",
+                                "status_code": 502,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Exception as exc:
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": False,
+                                "status": "failed",
+                                "stage": "failed",
+                                "cancelable": False,
+                                "error": str(exc) or "Unexpected upload failure",
+                                "status_code": 500,
+                                "updated_at": time.time(),
+                            }
+                        )
+            finally:
+                self._z1_job_submit_lock.release()
+
+        t = threading.Thread(target=_worker, name=f"z1-upload-{job_id[:6]}", daemon=True)
+        t.start()
+        return dict(initial_task)
+
+    def get_z1_job_task(self, job_id: str) -> Optional[Dict[str, Any]]:
+        clean_id = str(job_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            task = self._z1_job_tasks.get(clean_id)
+            return dict(task) if task is not None else None
+
+    def cancel_z1_job_task(self, job_id: Optional[str] = None) -> Dict[str, Any]:
+        """Request cooperative cancellation of an active Z1 SD upload."""
+        with self._lock:
+            target_id = str(job_id or "").strip() or (self._z1_active_job_id or "")
+            if not target_id:
+                raise Z1TransferRejectedError("No active upload to cancel")
+            if self._z1_active_job_id == target_id and self._z1_active_cancel_evt is not None:
+                self._z1_active_cancel_evt.set()
+                task = self._z1_job_tasks.get(target_id)
+                cur_status = "cancelling"
+                if task is not None:
+                    task["cancel_requested"] = True
+                    task["updated_at"] = time.time()
+                    cur_status = str(task.get("status") or "uploading")
+                return {
+                    "ok": True,
+                    "job_id": target_id,
+                    "cancelling": True,
+                    "status": cur_status,
+                }
+            task = self._z1_job_tasks.get(target_id)
+            if task is not None:
+                return {
+                    "ok": True,
+                    "job_id": target_id,
+                    "cancelling": False,
+                    "status": str(task.get("status") or "completed"),
+                }
+        raise KeyError(f"Unknown Z1 job id: {target_id}")
 
     def confirm_tool_change(self) -> Dict[str, Any]:
         """
@@ -4327,7 +4789,11 @@ class MonitorService:
                     source="sd_live" if self._live_sd_filename else None,
                     total_lines=0,
                     tool_count=0,
-                    active_tool_name=f"Tool T{act_t_live}" if act_t_live > 0 else "",
+                    active_tool_name=(
+                        WIRELESS_PROBE_TOOL_NAME
+                        if act_t_live == 0
+                        else (f"Tool T{act_t_live}" if act_t_live > 0 else "")
+                    ),
                     stock_diameter_mm=40.0,
                     base_total_sec=self._live_est_sec or 0.0,
                     scaled_total_sec=self._live_est_sec or 0.0,
@@ -4349,8 +4815,12 @@ class MonitorService:
                         eta_sec=0.0,
                         at_line=mach_model.played_lines or None,
                         next_tool_number=targ_t,
-                        next_tool_name=f"Tool T{targ_t}" if targ_t is not None else "Manual Tool",
-                        next_op_name=live_title or None,
+                        next_tool_name=(
+                            WIRELESS_PROBE_TOOL_NAME
+                            if targ_t == 0
+                            else (f"Tool T{targ_t}" if targ_t is not None else "Manual Tool")
+                        ),
+                        next_op_name="Auto Z-Probe" if targ_t == 0 else (live_title or None),
                         remaining_tool_changes=1,
                     )
                 else:
@@ -4489,15 +4959,26 @@ class MonitorService:
             "wy": wy,
             "wz": wz,
             "stock_d": round(job.stock_diameter_mm or 40.0, 1),
+            "xfer": bool(st.sd_transfer.active),
             "tools": tools_compact,
             "ops": ops_compact,
         }
+        if st.sd_transfer.active:
+            xfer = st.sd_transfer
+            summary["xfer_dir"] = "ul" if xfer.direction == "upload" else "dl"
+            summary["xfer_pct"] = int(round(xfer.pct))
+            summary["xfer_file"] = (xfer.filename or "")[:28]
+            summary["xfer_stage"] = (xfer.stage or ("uploading" if xfer.direction == "upload" else "downloading"))[:16]
+            summary["xfer_done"] = int(xfer.bytes_downloaded)
+            summary["xfer_tot"] = int(xfer.bytes_total)
 
         # Guarantee compact payload stays strictly under 1200 bytes for ESP32 SRAM buffers
         while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["ops"]) > 4:
             summary["ops"].pop()
         while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["tools"]) > 3:
             summary["tools"].pop()
+        while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["ops"]) > 2:
+            summary["ops"].pop()
         return summary
 
 

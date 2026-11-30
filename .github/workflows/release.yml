@@ -1,0 +1,261 @@
+name: Build & Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v1.0.0)"
+        required: true
+        type: string
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  test:
+    name: Run Python & Node Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest -q
+
+  build-xteink:
+    name: Build Xteink Firmware & CrossPoint Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-xteink-${{ hashFiles('devices/xteink_firmware/platformio.ini') }}
+          restore-keys: pio-xteink-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build Xteink X4 Pro, X4 Classic, and X4 firmware
+        run: |
+          pio run -d devices/xteink_firmware -e x4pro -e x4c -e x4
+
+      - name: Stage Xteink & CrossPoint release assets
+        run: |
+          mkdir -p release_xteink
+          cp devices/xteink_firmware/.pio/build/x4pro/firmware.bin release_xteink/z1_cnc_monitor_x4pro.bin
+          cp devices/xteink_firmware/.pio/build/x4c/firmware.bin release_xteink/z1_cnc_monitor_x4c.bin
+          cp devices/xteink_firmware/.pio/build/x4/firmware.bin release_xteink/z1_cnc_monitor_x4.bin
+          cp devices/xteink_firmware/crosspoint_dualboot_patch.diff release_xteink/crosspoint_dualboot_patch.diff
+          python3 - <<'PY'
+          import pathlib, zipfile
+          src = pathlib.Path("devices/xteink_crosspoint_plugin")
+          out = pathlib.Path("release_xteink/z1-monitor-crosspoint-plugin.zip")
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(src.rglob("*")):
+                  if p.is_file() and not p.name.startswith("."):
+                      zf.write(p, f"z1-monitor/{p.relative_to(src).as_posix()}")
+          PY
+
+      - name: Upload Xteink artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-xteink
+          path: release_xteink/
+
+  build-esp32-s3:
+    name: Build Waveshare 7" Touch & 3.16" Pendant Firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-s3-${{ hashFiles('devices/esp32_touch_7/platformio.ini', 'devices/esp32_pendant/platformio.ini') }}
+          restore-keys: pio-s3-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build Waveshare ESP32-S3-Touch-LCD-7 firmware
+        run: pio run -d devices/esp32_touch_7
+
+      - name: Build Waveshare ESP32-S3-LCD-3.16 Pendant firmware
+        run: pio run -d devices/esp32_pendant
+
+      - name: Stage ESP32-S3 firmware assets
+        run: |
+          mkdir -p release_esp32_s3
+          cp devices/esp32_touch_7/.pio/build/waveshare_s3_touch_7/firmware.bin release_esp32_s3/z1_touch7_waveshare_s3.bin
+          cp devices/esp32_pendant/.pio/build/esp32s3_pendant/firmware.bin release_esp32_s3/z1_pendant_waveshare_316.bin
+
+      - name: Upload ESP32-S3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-esp32-s3
+          path: release_esp32_s3/
+
+  build-android:
+    name: Build Android Companion App & Widget APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle 8.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.2.1"
+
+      - name: Test & build Android APK
+        working-directory: devices/android_widget
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Stage Android APK
+        run: |
+          mkdir -p release_android
+          cp devices/android_widget/app/build/outputs/apk/debug/app-debug.apk release_android/z1-monitor-android.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release_android/
+
+  build-python-dist:
+    name: Build Python Package (Wheel & Sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel & sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir release_python
+
+      - name: Upload Python package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-python
+          path: release_python/
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [test, build-xteink, build-esp32-s3, build-android, build-python-dist]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release_assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "Publishing release $TAG"
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+
+          cat > /tmp/release_notes.md <<EOF
+          ## Makera Z1 Monitor ${TAG}
+
+          ### Live Static Web App (No Server Required)
+          Open **https://${GITHUB_REPOSITORY_OWNER,,}.github.io/z1-monitor/** in Chrome / Edge / Brave for direct USB WebSerial CNC control, offline `.nc` timeline analysis, demo mode, and 1-click Xteink WebSerial flashing.
+
+          ### Included Release Assets
+          - **Xteink E-Reader Firmware:** \`z1_cnc_monitor_x4pro.bin\`, \`z1_cnc_monitor_x4c.bin\`, \`z1_cnc_monitor_x4.bin\`, \`crosspoint_dualboot_patch.diff\`
+          - **CrossPoint Reader Plugin:** \`z1-monitor-crosspoint-plugin.zip\`
+          - **Waveshare ESP32-S3 Displays:** \`z1_touch7_waveshare_s3.bin\` (7" Touch LCD), \`z1_pendant_waveshare_316.bin\` (3.16" Bar Pendant)
+          - **Android Companion App & 4x1 Widget:** \`z1-monitor-android.apk\`
+          - **Python Server Package:** \`.whl\` & \`.tar.gz\`
+          - **Checksums:** \`SHA256SUMS.txt\`
+          EOF
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --repo "$GH_REPO" --clobber
+          else
+            gh release create "$TAG" release_assets/* \
+              --repo "$GH_REPO" \
+              --title "Makera Z1 Monitor $TAG" \
+              --notes-file /tmp/release_notes.md \
+              --generate-notes
+          fi
+
+  deploy-pages:
+    name: Deploy Updated Static Web App to GitHub Pages
+    needs: [publish-release]
+    uses: ./.github/workflows/pages.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

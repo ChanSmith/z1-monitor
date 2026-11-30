@@ -54,6 +54,7 @@ class Z1WidgetProvider : AppWidgetProvider() {
         const val COLOR_AMBER = 0xFFF59E0B.toInt()
         const val COLOR_GREEN = 0xFF10B981.toInt()
         const val COLOR_RED = 0xFFEF4444.toInt()
+        const val COLOR_CYAN = 0xFF38BDF8.toInt()
         const val COLOR_MUTED = 0xFF94A3B8.toInt()
         const val COLOR_LIGHT = 0xFFE2E8F0.toInt()
 
@@ -240,8 +241,10 @@ class Z1WidgetProvider : AppWidgetProvider() {
         ) {
             val stLow = snap.state.lowercase(Locale.US)
             val isRunning = snap.reachable && snap.connected && stLow == "run"
-            val isActiveWifi = snap.reachable && snap.connected &&
-                stLow in setOf("run", "hold", "pause", "tool", "wait", "door")
+            val isActiveWifi = snap.reachable && (
+                snap.xferActive ||
+                    (snap.connected && stLow in setOf("run", "hold", "pause", "tool", "wait", "door"))
+                )
             val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val screenOn = pm?.isInteractive ?: true
 
@@ -371,6 +374,37 @@ class Z1WidgetProvider : AppWidgetProvider() {
             }
             val liveRemSec = (snap.remSec - ageSec).coerceAtLeast(0)
             val liveTcEtaSec = if (snap.tcHas) (snap.tcEtaSec - ageSec).coerceAtLeast(0) else 0
+            val xferActive = snap.xferActive
+            val xferIsUpload = snap.xferDir == "upload"
+            val xferTag = if (xferActive) {
+                "${if (xferIsUpload) "UL" else "DL"} ${snap.xferPct.coerceIn(0, 100)}%"
+            } else {
+                ""
+            }
+            val xferColor = if (xferIsUpload) COLOR_AMBER else COLOR_CYAN
+
+            if (xferActive && !isToolWait && !isRunning) {
+                val stageLow = snap.xferStage.lowercase(Locale.US)
+                val line1 = when {
+                    stageLow == "checking_md5" -> "Checking MD5…"
+                    stageLow == "starting" -> "Starting job…"
+                    xferIsUpload || stageLow == "uploading" -> "Uploading ${snap.xferPct.coerceIn(0, 100)}%"
+                    else -> "Downloading ${snap.xferPct.coerceIn(0, 100)}%"
+                }
+                val bytesStr = Z1SummaryClient.formatTransferBytes(snap.xferBytesDone, snap.xferBytesTotal)
+                val line2 = bytesStr.ifBlank {
+                    if (snap.viaRemote) "SD Transfer · Remote" else "SD Transfer"
+                }
+                return WidgetDisplayModel(
+                    stateText = xferTag,
+                    stateColor = if (stageLow == "starting") COLOR_GREEN else xferColor,
+                    jobText = snap.xferFile.ifBlank { snap.job.ifBlank { "Makera Z1 CNC" } },
+                    line1Text = line1,
+                    line1Color = if (stageLow == "starting") COLOR_GREEN else xferColor,
+                    line2Text = line2,
+                    line2Color = COLOR_LIGHT,
+                )
+            }
 
             val stateText: String
             val stateColor: Int
@@ -380,13 +414,19 @@ class Z1WidgetProvider : AppWidgetProvider() {
                     stateColor = COLOR_MUTED
                 }
                 isToolWait -> {
-                    stateText = "TOOL SWAP!"
+                    stateText = if (xferActive) "TOOL SWAP! · $xferTag" else "TOOL SWAP!"
                     stateColor = COLOR_RED
                 }
                 else -> {
                     val upState = snap.state.uppercase(Locale.US)
                     val pctPart = if (snap.remSec > 0 || snap.pct > 0) " · ${snap.pct}%" else ""
-                    val ovPart = if (snap.remSec > 0) "  F${snap.feedOv} S${snap.spindleOv}" else ""
+                    val ovPart = if (xferActive) {
+                        " · $xferTag"
+                    } else if (snap.remSec > 0) {
+                        "  F${snap.feedOv} S${snap.spindleOv}"
+                    } else {
+                        ""
+                    }
                     stateText = "$upState$pctPart$ovPart"
                     stateColor = if (stLow == "run") COLOR_GREEN else COLOR_AMBER
                 }

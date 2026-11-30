@@ -153,6 +153,25 @@ bool parseSummaryPayload(const String& body, uint32_t nowMs) {
   g_state.stockD = doc["stock_d"] | 40.0f;
   if (g_state.stockD <= 1.0f) g_state.stockD = 40.0f;
 
+  g_state.xferActive = doc["xfer"] | false;
+  if (g_state.xferActive) {
+    g_state.xferDir = String(doc["xfer_dir"] | "dl");
+    g_state.xferPct = doc["xfer_pct"] | 0;
+    if (g_state.xferPct < 0) g_state.xferPct = 0;
+    if (g_state.xferPct > 100) g_state.xferPct = 100;
+    g_state.xferFile = String(doc["xfer_file"] | "");
+    g_state.xferStage = String(doc["xfer_stage"] | "");
+    g_state.xferDoneBytes = doc["xfer_done"] | 0u;
+    g_state.xferTotalBytes = doc["xfer_tot"] | 0u;
+  } else {
+    g_state.xferDir = "";
+    g_state.xferPct = 0;
+    g_state.xferFile = "";
+    g_state.xferStage = "";
+    g_state.xferDoneBytes = 0u;
+    g_state.xferTotalBytes = 0u;
+  }
+
   g_state.tools.clear();
   if (doc["tools"].is<JsonArrayConst>()) {
     for (JsonObjectConst item : doc["tools"].as<JsonArrayConst>()) {

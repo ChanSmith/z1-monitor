@@ -53,7 +53,11 @@ class Z1TransferError(RuntimeError):
 
 
 class Z1TransferRejectedError(Z1TransferError):
-    """Raised when the CNC rejects an SD list/download (offline, missing file, or busy)."""
+    """Raised when the CNC rejects an SD list/download/upload (offline, missing file, or busy)."""
+
+
+class Z1TransferCancelledError(Z1TransferRejectedError):
+    """Raised when an active SD upload/download is explicitly cancelled by the user."""
 
 
 def _build_crc16_xmodem_table() -> Tuple[int, ...]:
@@ -244,9 +248,11 @@ def build_play_frame(sd_path: str) -> bytes:
 
 def parse_md5sum_output(raw_text: str) -> Optional[str]:
     """
-    Extract a valid 32-char lowercase hex MD5 digest from `md5sum <path> -e` output.
-    Rejects all-zeros (`0`*32) and stock Z1's 32-char placeholder
-    `default_md5_hash_value_32_bytes_` so callers never falsely skip an upload.
+    Extract a valid 32-char lowercase hex MD5 digest from `md5sum <path> -e` or
+    `0xB1` (`PTYPE_FILE_MD5`) output. Handles both whitespace-separated and real
+    Makera Z1 space-less `<32-hex>/sd/...` replies, while rejecting all-zeros
+    (`0`*32) and stock Z1's 32-char non-hex placeholder
+    `default_md5_hash_value_32_bytes_`.
     """
     if not raw_text:
         return None
@@ -257,13 +263,11 @@ def parse_md5sum_output(raw_text: str) -> Optional[str]:
         low = line.lower()
         if "file not found" in low or "error" in low or "could not open" in low:
             return None
-        first_tok = low.split()[0]
-        if (
-            len(first_tok) == 32
-            and first_tok != ("0" * 32)
-            and all(c in "0123456789abcdef" for c in first_tok)
-        ):
-            return first_tok
+        m = re.match(r"^([0-9a-f]{32})(?:$|[\s/\\])", low)
+        if m:
+            digest = m.group(1)
+            if digest != ("0" * 32):
+                return digest
     return None
 
 
@@ -2142,9 +2146,10 @@ class MakeraZ1TcpMonitorClient:
                     "e_states",
                     "unsupported command",
                     "not homed",
-                    "halt",
+                    "halted",
+                    "system halt",
                 )
-            )
+            ) or low.startswith("halt")
 
         with self._rpc_lock:
             q: queue.Queue[MakeraFrame] = queue.Queue()
@@ -2209,16 +2214,22 @@ class MakeraZ1TcpMonitorClient:
         sd_path: str,
         *,
         timeout_sec: float = 10.0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """
-        Query the MD5 digest of `sd_path` on the Makera Z1 SD card via
-        `md5sum <encoded_path> -e` (`0xA2`, spaces encoded as `\\x01`).
-        Returns a validated 32-char lowercase hex MD5, or `None` if missing,
-        unreadable, or firmware returns the stock 32-char non-hex placeholder.
+        Query the MD5 digest of `sd_path` on the Makera Z1 SD card quickly using the
+        native `0xB0` (`download`) -> `0xB1` (`PTYPE_FILE_MD5`) -> `0xB5` (`PTYPE_FILE_CAN`)
+        header probe.
+
+        Why `0xB0 download` instead of `md5sum -e`:
+        On real Makera Z1 firmware, `md5sum <path> -e` hashes the file from scratch at
+        ~445 KB/s and blocks the ESP32 for 30-50+ s on multi-MB relief `.nc` files,
+        whereas `0xB0 download` serves the Z1's cached `/sd/gcodes/.md5/<basename>`
+        sidecar in ~0.19 s and immediately returns `0xB5` (~0.20 s) when missing.
         """
         _, norm_path = normalize_sd_gcode_path(sd_path)
         encoded_path = encode_sd_path_for_console(norm_path)
-        pkt = build_ctrl_multi_frame(f"md5sum {encoded_path} -e")
+        start_pkt = build_frame(PTYPE_FILE_START, f"download {encoded_path}\n".encode("utf-8"))
 
         with self._rpc_lock:
             q: queue.Queue[MakeraFrame] = queue.Queue()
@@ -2227,59 +2238,93 @@ class MakeraZ1TcpMonitorClient:
                     raise Z1TransferRejectedError("Not connected to CNC")
                 self._rpc_queue = q
 
+            probe_started = False
+            probe_closed = False
             try:
-                if not self._send_packet(pkt):
-                    raise Z1TransferRejectedError("Not connected to CNC")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise Z1TransferCancelledError("Upload cancelled")
 
-                deadline = time.monotonic() + max(0.5, float(timeout_sec))
-                load_chunks: List[str] = []
-                normal_lines: List[str] = []
+                now = time.monotonic()
+                self.tracker.sd_transfer_active_until = max(
+                    self.tracker.sd_transfer_active_until,
+                    now + 5.0,
+                )
+                if not self._send_packet(start_pkt):
+                    raise Z1TransferRejectedError("Not connected to CNC")
+                probe_started = True
+
+                deadline = now + max(0.5, float(timeout_sec))
                 rpc_console = ConsoleLineAssembler()
 
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    wait_slice = min(rem, 0.25 if normal_lines and not load_chunks else rem)
-                    try:
-                        frm = q.get(timeout=max(0.02, wait_slice))
-                    except queue.Empty:
-                        if normal_lines and not load_chunks:
+                def _drain_cancel_ack() -> None:
+                    nonlocal probe_closed
+                    if probe_closed or not probe_started:
+                        return
+                    self._send_packet(build_frame(PTYPE_FILE_CAN, b""))
+                    probe_closed = True
+                    ack_deadline = time.monotonic() + 0.35
+                    while time.monotonic() < ack_deadline:
+                        rem_ack = ack_deadline - time.monotonic()
+                        if rem_ack <= 0.0:
                             break
+                        try:
+                            ack_frm = q.get(timeout=min(rem_ack, 0.08))
+                        except queue.Empty:
+                            break
+                        if ack_frm.ptype in (PTYPE_FILE_CAN, PTYPE_FILE_END, self._RPC_DISCONNECT_PTYPE):
+                            break
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _drain_cancel_ack()
+                        raise Z1TransferCancelledError("Upload cancelled")
+                    now = time.monotonic()
+                    self.tracker.sd_transfer_active_until = max(
+                        self.tracker.sd_transfer_active_until,
+                        now + 5.0,
+                    )
+                    rem = deadline - now
+                    if rem <= 0.0:
+                        _drain_cancel_ack()
+                        return None
+                    try:
+                        frm = q.get(timeout=min(rem, 0.2))
+                    except queue.Empty:
                         continue
 
                     if frm.ptype == self._RPC_DISCONNECT_PTYPE:
-                        raise Z1TransferError("CNC TCP connection closed during md5sum check")
+                        probe_closed = True
+                        raise Z1TransferError("CNC TCP connection closed during MD5 check")
 
-                    if frm.ptype == PTYPE_LOAD_INFO:
-                        load_chunks.append(frm.payload.decode("utf-8", errors="replace"))
-                        continue
+                    if frm.ptype == PTYPE_FILE_MD5:
+                        digest = parse_md5sum_output(frm.payload.decode("ascii", errors="ignore"))
+                        _drain_cancel_ack()
+                        return digest
 
-                    if frm.ptype == PTYPE_LOAD_FINISH:
-                        txt = frm.payload.decode("utf-8", errors="replace")
-                        if txt:
-                            load_chunks.append(txt)
-                        break
-
-                    if frm.ptype in (PTYPE_LOAD_ERROR, PTYPE_FILE_CAN):
+                    if frm.ptype in (PTYPE_FILE_CAN, PTYPE_LOAD_ERROR):
+                        probe_closed = True
+                        reason = frm.payload.decode("utf-8", errors="replace").strip().lower()
+                        if any(p in reason for p in ("currently printing", "currently playing", "e_states", "busy")):
+                            raise Z1TransferRejectedError(
+                                frm.payload.decode("utf-8", errors="replace").strip() or "CNC busy"
+                            )
                         return None
 
                     if frm.ptype == PTYPE_NORMAL_INFO:
                         for ln in rpc_console.feed(frm.payload):
                             low = ln.lower()
-                            if "file not found" in low or "could not open" in low:
+                            if "file not found" in low or "could not open" in low or "failed to open" in low:
+                                probe_closed = True
                                 return None
                             if low.startswith("alarm:") or low.startswith("error:") or "e_states" in low:
+                                probe_closed = True
                                 raise Z1TransferRejectedError(ln)
-                            normal_lines.append(ln)
-                            if parse_md5sum_output(ln) is not None or low == "ok":
-                                return parse_md5sum_output("\n".join(normal_lines))
-
-                combined = "".join(load_chunks)
-                if normal_lines:
-                    combined = (combined + "\n" + "\n".join(normal_lines)).strip()
-                return parse_md5sum_output(combined)
+            except Exception:
+                if probe_started and not probe_closed:
+                    self._send_packet(build_frame(PTYPE_FILE_CAN, b""))
+                raise
             finally:
+                self.tracker.sd_transfer_active_until = time.monotonic() + 0.35
                 with self._lock:
                     if self._rpc_queue is q:
                         self._rpc_queue = None
@@ -2289,10 +2334,11 @@ class MakeraZ1TcpMonitorClient:
         sd_path: str,
         data: bytes | bytearray | memoryview,
         *,
-        stall_timeout_sec: float = 12.0,
+        stall_timeout_sec: float = 35.0,
         overall_timeout_sec: Optional[float] = None,
         max_retries: int = 50,
         on_progress: Optional[Callable[[int, int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, object]:
         """
         Upload raw `.nc` bytes (unmodified) to `sd_path` on Makera Z1 over TCP :2222
@@ -2306,6 +2352,7 @@ class MakeraZ1TcpMonitorClient:
              - `0xB6` -> resend last frame
              - `0xB4` -> upload complete!
              - `0xB5` -> machine cancelled/rejected upload
+        Supports immediate cooperative cancellation via `cancel_event` (sends `0xB5`).
         """
         _, norm_path = normalize_sd_gcode_path(sd_path)
         raw_bytes = bytes(data)
@@ -2317,7 +2364,7 @@ class MakeraZ1TcpMonitorClient:
         total_budget = (
             float(overall_timeout_sec)
             if overall_timeout_sec is not None
-            else max(120.0, float(total_blocks) * 1.5 + 30.0)
+            else max(180.0, float(total_blocks) * 2.0 + 60.0)
         )
 
         with self._rpc_lock:
@@ -2329,8 +2376,31 @@ class MakeraZ1TcpMonitorClient:
 
             transfer_started = False
             transfer_done = False
+            cancel_sent = False
             rpc_console = ConsoleLineAssembler()
+
+            def _send_cancel_and_drain() -> None:
+                nonlocal cancel_sent
+                if cancel_sent or not transfer_started or transfer_done:
+                    return
+                cancel_sent = True
+                self._send_packet(build_frame(PTYPE_FILE_CAN, b""))
+                ack_deadline = time.monotonic() + 0.35
+                while time.monotonic() < ack_deadline:
+                    rem_ack = ack_deadline - time.monotonic()
+                    if rem_ack <= 0.0:
+                        break
+                    try:
+                        ack_frm = q.get(timeout=min(rem_ack, 0.08))
+                    except queue.Empty:
+                        break
+                    if ack_frm.ptype in (PTYPE_FILE_CAN, PTYPE_FILE_END, self._RPC_DISCONNECT_PTYPE):
+                        break
+
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise Z1TransferCancelledError("Upload cancelled")
+
                 now = time.monotonic()
                 overall_deadline = now + total_budget
                 stall_deadline = now + stall_sec
@@ -2353,6 +2423,10 @@ class MakeraZ1TcpMonitorClient:
                 bytes_sent = 0
 
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _send_cancel_and_drain()
+                        raise Z1TransferCancelledError("Upload cancelled")
+
                     now = time.monotonic()
                     self.tracker.sd_transfer_active_until = max(
                         self.tracker.sd_transfer_active_until,
@@ -2363,13 +2437,14 @@ class MakeraZ1TcpMonitorClient:
                     if now >= stall_deadline:
                         raise Z1TransferError(f"Upload stalled waiting for CNC response ({norm_path})")
 
-                    wait_for = min(overall_deadline - now, stall_deadline - now, 0.5)
+                    wait_for = min(overall_deadline - now, stall_deadline - now, 0.25)
                     try:
                         frm = q.get(timeout=max(0.02, wait_for))
                     except queue.Empty:
                         continue
 
                     if frm.ptype == self._RPC_DISCONNECT_PTYPE:
+                        cancel_sent = True
                         raise Z1TransferError("CNC TCP connection closed during SD file upload")
 
                     if frm.ptype == PTYPE_NORMAL_INFO:
@@ -2404,6 +2479,7 @@ class MakeraZ1TcpMonitorClient:
                     stall_deadline = time.monotonic() + stall_sec
 
                     if frm.ptype == PTYPE_FILE_CAN:
+                        cancel_sent = True
                         reason = frm.payload.decode("utf-8", errors="replace").strip()
                         raise Z1TransferRejectedError(reason or f"CNC cancelled upload for {norm_path}")
 
@@ -2427,9 +2503,17 @@ class MakeraZ1TcpMonitorClient:
                         last_payload = struct.pack(">IH", total_blocks, FILE_BLOCK_BYTES)
                         if not self._send_packet(build_frame(PTYPE_FILE_VIEW, last_payload)):
                             raise Z1TransferError("Lost CNC connection while sending upload geometry")
+                        if on_progress is not None:
+                            try:
+                                on_progress(0, total_blocks, 0)
+                            except Exception:
+                                pass
                         continue
 
                     if frm.ptype == PTYPE_FILE_DATA:
+                        if cancel_event is not None and cancel_event.is_set():
+                            _send_cancel_and_drain()
+                            raise Z1TransferCancelledError("Upload cancelled")
                         if len(frm.payload) < 4:
                             raise Z1TransferError("Malformed 0xB3 FILE_DATA request from CNC (< 4 bytes)")
                         (seq,) = struct.unpack(">I", frm.payload[:4])
@@ -2459,8 +2543,7 @@ class MakeraZ1TcpMonitorClient:
                             "blocks": total_blocks,
                         }
             except Exception:
-                if transfer_started and not transfer_done:
-                    self._send_packet(build_frame(PTYPE_FILE_CAN, b""))
+                _send_cancel_and_drain()
                 raise
             finally:
                 self.tracker.sd_transfer_active_until = time.monotonic() + 0.5

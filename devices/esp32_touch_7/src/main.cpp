@@ -355,9 +355,10 @@ void loop() {
 
   // 3. Screen Auto-Off (backlight off, touch to wake) & Deep Sleep (BOOT button to wake)
   const auto& curSt = z1_client::state();
-  const bool cncBusy = curSt.online && curSt.machineConnected &&
-                       (curSt.state == "Run" || curSt.state == "Hold" ||
-                        curSt.state == "Pause" || curSt.state == "Tool" || curSt.tcWait);
+  const bool cncBusy = curSt.online && (curSt.xferActive ||
+                       (curSt.machineConnected &&
+                        (curSt.state == "Run" || curSt.state == "Hold" ||
+                         curSt.state == "Pause" || curSt.state == "Tool" || curSt.tcWait)));
   static uint32_t lastBusyOrTouchMs = 0;
   if (lastBusyOrTouchMs == 0 || cncBusy || g_lastActivityMs > lastBusyOrTouchMs) {
     lastBusyOrTouchMs = nowMs;
@@ -384,7 +385,10 @@ void loop() {
   z1_client::ensureWifiSta(nowMs);
 
   const bool udpWake = z1_client::pollUdpWakeup(nowMs);
-  const uint32_t pollMs = static_cast<uint32_t>(g_cfg.pollSec) * 1000UL;
+  uint32_t pollMs = static_cast<uint32_t>(g_cfg.pollSec) * 1000UL;
+  if (curSt.xferActive && pollMs > 1500UL) {
+    pollMs = 1500UL;
+  }
   if (udpWake || g_lastPollMs == 0 || (nowMs - g_lastPollMs >= pollMs)) {
     g_lastPollMs = nowMs;
     const bool ok = z1_client::pollSummaryNow(nowMs);

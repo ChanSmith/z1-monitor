@@ -91,7 +91,7 @@ See [`devices/README.md`](devices/README.md) and [`AGENTS.md`](AGENTS.md) for ad
 
 ## Static Client-Side Web Mode (No Server Required)
 
-The same `static/` frontend also runs **100% client-side** when deployed to GitHub Pages (via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)) or any static file host:
+Try it live at **[https://chansmith.github.io/z1-monitor/](https://chansmith.github.io/z1-monitor/)** — the same `static/` frontend runs **100% client-side** on GitHub Pages (deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)) or any static file host, with prebuilt firmware & Android APKs published via [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 - **Direct USB CNC Control (Desktop Chrome/Edge/Brave):** Connect to a Makera Z1 over USB using WebSerial for live telemetry, Hold/Resume/Abort, Feed/Speed Overrides, Unlock, Jog/Goto, Confirm Tool Change, SD file listing/downloading, and direct `.nc` upload + start (`MD5` check, Auto-Blow, Auto Z-Probe, Play).
 - **Local `.NC` Timeline & Tool-Sheet Analyzer:** Drag & drop any `.nc` file to inspect operations, tool changes, embedded thumbnails, and feed-override ETA scaling completely offline.

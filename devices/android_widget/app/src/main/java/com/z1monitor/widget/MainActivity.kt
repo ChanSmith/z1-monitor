@@ -95,6 +95,15 @@ class MainActivity : Activity() {
     private lateinit var tvKeyInfo: TextView
     private lateinit var pairedKeysList: LinearLayout
 
+    private lateinit var cardTransfer: LinearLayout
+    private lateinit var tvXferTitle: TextView
+    private lateinit var tvXferPct: TextView
+    private lateinit var tvXferFile: TextView
+    private lateinit var tvXferBytes: TextView
+    private lateinit var pbXferProgress: ProgressBar
+    private lateinit var btnXferCancel: Button
+    private var cancelUploadInFlight: Boolean = false
+
     private lateinit var cardHero: LinearLayout
     private lateinit var tvHeroState: TextView
     private lateinit var tvHeroPct: TextView
@@ -230,6 +239,36 @@ class MainActivity : Activity() {
         keysPanel = findViewById(R.id.layout_keys_panel)
         tvKeyInfo = findViewById(R.id.tv_key_info)
         pairedKeysList = findViewById(R.id.layout_paired_keys)
+
+        cardTransfer = findViewById(R.id.card_transfer)
+        tvXferTitle = findViewById(R.id.tv_xfer_title)
+        tvXferPct = findViewById(R.id.tv_xfer_pct)
+        tvXferFile = findViewById(R.id.tv_xfer_file)
+        tvXferBytes = findViewById(R.id.tv_xfer_bytes)
+        pbXferProgress = findViewById(R.id.pb_xfer_progress)
+        btnXferCancel = findViewById(R.id.btn_xfer_cancel)
+        btnXferCancel.setOnClickListener {
+            if (cancelUploadInFlight) return@setOnClickListener
+            cancelUploadInFlight = true
+            btnXferCancel.isEnabled = false
+            btnXferCancel.text = "Cancelling…"
+            val appCtx = applicationContext
+            actionExecutor.execute {
+                val res = Z1SummaryClient.cancelActiveUpload(appCtx)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    cancelUploadInFlight = false
+                    btnXferCancel.isEnabled = true
+                    btnXferCancel.text = "✕ Cancel Upload"
+                    if (res.ok) {
+                        showControlToast("Upload cancellation requested", isError = false)
+                        scheduleQuickRefresh(350L)
+                    } else {
+                        showControlToast(res.message, isError = true)
+                    }
+                }
+            }
+        }
 
         cardHero = findViewById(R.id.card_hero)
         tvHeroState = findViewById(R.id.tv_hero_state)
@@ -440,6 +479,10 @@ class MainActivity : Activity() {
         val isRunning = snap != null && snap.connected && stLow == "run"
         val isLocal = snap != null && !snap.viaRemote && onWifi
 
+        if (snap != null && snap.xferActive) {
+            return if (isLocal) 1_500L else 3_000L
+        }
+
         return when {
             isLocal && isRunning -> 60_000L // 1 min
             isLocal -> 600_000L // 10 mins
@@ -595,6 +638,7 @@ class MainActivity : Activity() {
             tvFinishClock.setTextColor(muted)
             tvFinishDur.text = lastErrorMsg ?: endpointShort
         }
+        cardTransfer.visibility = View.GONE
         layoutSwapBlock.visibility = View.GONE
         pbJobProgress.progress = 0
         tvHeroElapsed.text = "Elapsed ${Z1SummaryClient.formatDuration(0, durFmt)}"
@@ -663,6 +707,35 @@ class MainActivity : Activity() {
 
         val stLow = snap.state.lowercase(Locale.US)
         val isToolWait = snap.tcWait || stLow == "tool"
+        val sky = Color.parseColor("#38BDF8")
+
+        if (snap.xferActive && !isLost) {
+            cardTransfer.visibility = View.VISIBLE
+            val stageLow = snap.xferStage.lowercase(Locale.US)
+            val isUpload = snap.xferDir == "upload"
+            val (titleText, accentColor) = when {
+                stageLow == "checking_md5" -> "CHECKING MD5 ON Z1 SD" to amber
+                stageLow == "starting" -> "STARTING JOB ON Z1" to green
+                isUpload || stageLow == "uploading" -> "UPLOADING TO Z1 SD" to amber
+                else -> "DOWNLOADING FROM Z1 SD" to sky
+            }
+            tvXferTitle.text = titleText
+            tvXferTitle.setTextColor(accentColor)
+            tvXferPct.text = "${snap.xferPct}%"
+            tvXferFile.text = snap.xferFile.ifBlank { "SD Card Transfer" }
+            tvXferBytes.text = Z1SummaryClient.formatTransferBytes(snap.xferBytesDone, snap.xferBytesTotal)
+            pbXferProgress.progress = snap.xferPct.coerceIn(0, 100)
+            pbXferProgress.progressTintList = ColorStateList.valueOf(accentColor)
+            val showCancel = isUpload && snap.xferCancelable
+            btnXferCancel.visibility = if (showCancel) View.VISIBLE else View.GONE
+            if (!showCancel && !cancelUploadInFlight) {
+                btnXferCancel.isEnabled = true
+                btnXferCancel.text = "✕ Cancel Upload"
+            }
+        } else {
+            cardTransfer.visibility = View.GONE
+        }
+
         cardHero.setBackgroundResource(
             if (isToolWait) R.drawable.card_alert_bg else R.drawable.card_bg,
         )

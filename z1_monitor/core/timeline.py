@@ -60,6 +60,9 @@ def _clean_op_name(name: Optional[str], strip_tool_badge: bool = True, fallback:
     return s or fallback
 
 
+WIRELESS_PROBE_TOOL_NAME = "Wireless Probe"
+
+
 @dataclass
 class TimelineSegment:
     index: int
@@ -361,18 +364,26 @@ class JobTimeline:
                 if (target_tool is not None and int(target_tool) >= 0)
                 else (cur_seg.tool_number if cur_seg is not None else None)
             )
-            t_name = (
-                self.tools.get(t_num, "")
-                if t_num is not None
-                else ""
-            ) or (cur_seg.tool_name if cur_seg is not None else "")
-            op_name = cur_seg.name if cur_seg is not None else None
-            at_line = eff_line or (cur_seg.tool_change_line if cur_seg is not None else None)
-            later_changes = [
-                seg
-                for seg in upcoming_tc_segments
-                if cur_seg is None or seg.index > cur_seg.index
-            ]
+            if t_num == 0:
+                t_name = self.tools.get(0, "") or WIRELESS_PROBE_TOOL_NAME
+                op_name = "Auto Z-Probe"
+                at_line = eff_line if eff_line > 0 else None
+                later_changes = list(upcoming_tc_segments)
+            else:
+                t_name = (
+                    self.tools.get(t_num, "")
+                    if t_num is not None
+                    else ""
+                )
+                if not t_name and cur_seg is not None and (t_num is None or cur_seg.tool_number == t_num):
+                    t_name = cur_seg.tool_name
+                op_name = cur_seg.name if cur_seg is not None else None
+                at_line = eff_line or (cur_seg.tool_change_line if cur_seg is not None else None)
+                later_changes = [
+                    seg
+                    for seg in upcoming_tc_segments
+                    if cur_seg is None or seg.index > cur_seg.index
+                ]
             next_tool_change = NextToolChange(
                 has_upcoming=True,
                 waiting_now=True,
@@ -404,7 +415,9 @@ class JobTimeline:
         # Resolve active_tool_name from current segment / machine active tool
         cur_seg_obj = self.segments[cur_seg_idx] if (self.segments and 0 <= cur_seg_idx < len(self.segments)) else None
         resolved_active_tool_name = ""
-        if active_tool is not None and int(active_tool) > 0 and int(active_tool) in self.tools:
+        if active_tool is not None and int(active_tool) == 0:
+            resolved_active_tool_name = self.tools.get(0, "") or WIRELESS_PROBE_TOOL_NAME
+        elif active_tool is not None and int(active_tool) > 0 and int(active_tool) in self.tools:
             resolved_active_tool_name = self.tools[int(active_tool)]
         elif cur_seg_obj is not None and cur_seg_obj.tool_name:
             resolved_active_tool_name = cur_seg_obj.tool_name

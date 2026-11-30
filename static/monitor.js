@@ -224,6 +224,7 @@ const state = {
   customServerToken: "",
   standaloneManifest: null,
   z1UploadBusy: false,
+  sdUploadCancelling: false,
 };
 
 // ----------------------------------------------------------------------------
@@ -281,23 +282,68 @@ function getJobDisplayTitle(job) {
   return stripNcExt(job.filename) || baseFilename(job.filename);
 }
 
+function formatSdTransferBytesPair(xfer) {
+  const bytesDone = Math.max(0, Number(xfer?.bytes_transferred ?? xfer?.bytes_downloaded ?? 0));
+  const bytesTotal = Math.max(0, Number(xfer?.bytes_total || 0));
+  if (bytesTotal > 0) {
+    return `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)}`;
+  }
+  return bytesDone > 0 ? formatBytes(bytesDone) : "";
+}
+
+function resolveSdTransferPct(xfer) {
+  if (!xfer) return 0;
+  const totalBlocks = Math.max(0, Number(xfer.total_blocks || 0));
+  const doneBlocks = Math.max(0, Number(xfer.done_blocks || 0));
+  const bytesDone = Math.max(0, Number(xfer.bytes_transferred ?? xfer.bytes_downloaded ?? 0));
+  const bytesTotal = Math.max(0, Number(xfer.bytes_total || 0));
+  if (xfer.pct !== undefined && xfer.pct !== null && Number.isFinite(Number(xfer.pct))) {
+    const p = Number(xfer.pct);
+    if (p > 0 || totalBlocks > 0 || bytesTotal > 0) {
+      return Math.min(100, Math.max(0, p));
+    }
+  }
+  if (totalBlocks > 0) {
+    return Math.min(100, Math.max(0, (doneBlocks / totalBlocks) * 100));
+  }
+  if (bytesTotal > 0) {
+    return Math.min(100, Math.max(0, (bytesDone / bytesTotal) * 100));
+  }
+  return 0;
+}
+
 function formatSdTransferStatus(xfer, fallbackFilename = "") {
   if (!xfer || !xfer.active) return "";
-  const totalBlocks = Number(xfer.total_blocks || 0);
+  const isUpload = String(xfer.direction || "").toLowerCase() === "upload";
+  const stage = String(xfer.stage || "").toLowerCase();
+  const totalBlocks = Math.max(0, Number(xfer.total_blocks || 0));
   const doneBlocks = Math.max(0, Number(xfer.done_blocks || 0));
   const attempt = Math.max(1, Number(xfer.attempt || 1));
   const maxAttempts = Math.max(attempt, Number(xfer.max_attempts || 3));
+  const fname = baseFilename(xfer.filename || xfer.sd_path || fallbackFilename || "file") || "file";
+  const bytesTxt = formatSdTransferBytesPair(xfer);
+  const pct = Math.round(resolveSdTransferPct(xfer));
+
+  if (isUpload) {
+    if (stage === "checking_md5") {
+      return `🔍 Checking MD5 on Z1 (${fname})…`;
+    }
+    if (stage === "starting") {
+      return `▶ Starting job on Z1 (${fname})…`;
+    }
+    if (totalBlocks > 0 || Number(xfer.bytes_total || 0) > 0) {
+      const blocksTxt = totalBlocks > 0 ? `${doneBlocks}/${totalBlocks}` : "";
+      const detail = [blocksTxt, bytesTxt].filter(Boolean).join(" · ");
+      const retrySuffix = attempt > 1 ? ` · retry ${attempt}/${maxAttempts}` : "";
+      return `⬆ Uploading ${pct}%${detail ? ` (${detail})` : ""}${retrySuffix}…`;
+    }
+    return `⬆ Uploading ${fname} to Z1 SD…`;
+  }
+
   if (totalBlocks > 0) {
-    const rawPct =
-      xfer.pct !== undefined && xfer.pct !== null && Number.isFinite(Number(xfer.pct))
-        ? Number(xfer.pct)
-        : (doneBlocks / totalBlocks) * 100;
-    const pct = Math.min(100, Math.max(0, Math.round(rawPct)));
-    const bytesTxt = formatBytes(xfer.bytes_downloaded || 0);
     const retrySuffix = attempt > 1 ? ` · retry ${attempt}/${maxAttempts}` : "";
     return `⏳ Downloading ${pct}% (${doneBlocks}/${totalBlocks}${bytesTxt ? ` · ${bytesTxt}` : ""})${retrySuffix}…`;
   }
-  const fname = baseFilename(xfer.filename || fallbackFilename || "file") || "file";
   const retrySuffix = attempt > 1 ? ` (retry ${attempt}/${maxAttempts})` : "";
   return `⏳ Preparing ${fname} on CNC${retrySuffix}…`;
 }
@@ -437,7 +483,7 @@ function triggerToolChangeAlertIfNeeded(status) {
   }
 
   const toolNum = ntc.next_tool_number ?? mach.target_tool ?? mach.active_tool ?? "?";
-  const toolName = ntc.next_tool_name || `Tool T${toolNum}`;
+  const toolName = ntc.next_tool_name || (toolNum === 0 ? "Wireless Probe" : `Tool T${toolNum}`);
   const sig = `${status?.job?.filename || "job"}:T${toolNum}:L${ntc.at_line ?? 0}`;
 
   const isNewSwap = state.lastAlertSignature !== sig;
@@ -625,13 +671,13 @@ async function apiPostJson(url, body = {}) {
 
 function getEffectivePollMs(status = state.lastStatus) {
   if (!isUiVisible()) {
-    if (state.sdDownloadBusy) {
+    if (state.sdDownloadBusy || state.z1UploadBusy) {
       return SD_TRANSFER_POLL_INTERVAL_MS;
     }
     return HIDDEN_SOUND_POLL_INTERVAL_MS;
   }
   const baseMs = Number(state.pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS;
-  if (state.sdDownloadBusy || Boolean(status?.sd_transfer?.active)) {
+  if (state.sdDownloadBusy || state.z1UploadBusy || Boolean(status?.sd_transfer?.active)) {
     return Math.min(baseMs, SD_TRANSFER_POLL_INTERVAL_MS);
   }
   if (baseMs !== DEFAULT_POLL_INTERVAL_MS) {
@@ -1007,7 +1053,107 @@ function renderTopPillsAndConnection(status) {
 function syncSdTransferUi(status) {
   const xfer = status?.sd_transfer || null;
   const xferActive = Boolean(xfer?.active);
+  const isUpload = xferActive && String(xfer?.direction || "").toLowerCase() === "upload";
+  const stage = xferActive ? String(xfer?.stage || "").toLowerCase() : "";
   const sdBusy = state.sdDownloadBusy || xferActive;
+
+  // Update dedicated bidirectional SD transfer progress banner in hero card
+  const banner = queryRole("sd-transfer-banner");
+  const iconEl = queryRole("sd-transfer-icon");
+  const headlineEl = queryRole("sd-transfer-headline");
+  const metaEl = queryRole("sd-transfer-meta");
+  const pctEl = queryRole("sd-transfer-pct");
+  const barEl = queryRole("sd-transfer-bar");
+  const barFillEl = queryRole("sd-transfer-bar-fill");
+  const btnCancel = queryRole("btn-cancel-sd-upload");
+
+  if (!xferActive || !isUpload || !xfer?.cancelable) {
+    state.sdUploadCancelling = false;
+  }
+
+  if (banner) {
+    if (sdBusy) {
+      banner.hidden = false;
+      banner.classList.toggle("is-upload", isUpload);
+      banner.classList.toggle("is-download", !isUpload);
+
+      const fname = baseFilename(xfer?.filename || xfer?.sd_path || state.sdDownloadFilename || "");
+      const doneBlocks = Math.max(0, Number(xfer?.done_blocks || 0));
+      const totalBlocks = Math.max(0, Number(xfer?.total_blocks || 0));
+      const attempt = Math.max(1, Number(xfer?.attempt || 1));
+      const maxAttempts = Math.max(attempt, Number(xfer?.max_attempts || 3));
+      const bytesTxt = xferActive ? formatSdTransferBytesPair(xfer) : "";
+      const pctVal = xferActive ? resolveSdTransferPct(xfer) : 0;
+      const pctRound = Math.round(pctVal);
+
+      let icon = "⬇";
+      let stageTitle = "Downloading from Z1 SD…";
+      let isIndeterminate = !xferActive || (totalBlocks <= 0 && Number(xfer?.bytes_total || 0) <= 0 && pctVal <= 0);
+      let pctText = isIndeterminate ? "…" : `${pctRound}%`;
+
+      if (isUpload) {
+        if (stage === "checking_md5") {
+          icon = "🔍";
+          stageTitle = "Checking MD5 on Z1…";
+          isIndeterminate = pctVal <= 0;
+          pctText = isIndeterminate ? "MD5" : `${pctRound}%`;
+        } else if (stage === "starting") {
+          icon = "▶";
+          stageTitle = "Starting job on Z1…";
+          isIndeterminate = pctVal <= 0;
+          pctText = isIndeterminate ? "START" : `${pctRound}%`;
+        } else {
+          icon = "⬆";
+          stageTitle = "Uploading to Z1 SD…";
+        }
+      }
+
+      if (iconEl) iconEl.textContent = icon;
+      if (headlineEl) {
+        headlineEl.textContent = fname ? `${stageTitle} · ${fname}` : stageTitle;
+      }
+
+      const metaParts = [];
+      if (bytesTxt) metaParts.push(bytesTxt);
+      if (totalBlocks > 0) metaParts.push(`${doneBlocks}/${totalBlocks} blocks`);
+      if (attempt > 1) metaParts.push(`retry ${attempt}/${maxAttempts}`);
+      if (metaParts.length === 0) {
+        if (isUpload && stage === "checking_md5") {
+          metaParts.push("Comparing local file hash with /sd/gcodes/…");
+        } else if (isUpload && stage === "starting") {
+          metaParts.push("Preparing Auto-Blow / Z-Probe and starting job…");
+        } else if (isUpload) {
+          metaParts.push("Transferring file blocks to Makera Z1…");
+        } else {
+          metaParts.push("Preparing SD transfer from Makera Z1…");
+        }
+      }
+      if (metaEl) metaEl.textContent = metaParts.join(" · ");
+      if (pctEl) pctEl.textContent = pctText;
+      if (barEl) barEl.setAttribute("aria-valuenow", String(pctRound));
+      if (barFillEl) {
+        barFillEl.classList.toggle("is-indeterminate", isIndeterminate);
+        barFillEl.style.width = isIndeterminate ? "38%" : `${pctVal.toFixed(1)}%`;
+      }
+
+      if (btnCancel) {
+        const showCancel = xferActive && isUpload && Boolean(xfer?.cancelable);
+        btnCancel.hidden = !showCancel;
+        if (showCancel) {
+          btnCancel.disabled = Boolean(state.sdUploadCancelling);
+          btnCancel.textContent = state.sdUploadCancelling ? "Cancelling…" : "✕ Cancel Upload";
+        }
+      }
+    } else {
+      banner.hidden = true;
+      banner.classList.remove("is-upload", "is-download");
+      if (btnCancel) {
+        btnCancel.hidden = true;
+        btnCancel.disabled = false;
+        btnCancel.textContent = "✕ Cancel Upload";
+      }
+    }
+  }
 
   if (sdBusy) {
     const label = xferActive
@@ -1021,6 +1167,9 @@ function syncSdTransferUi(status) {
     }
     if (els.cncFilesPanel && !els.cncFilesPanel.hidden && els.cncFilesStatus) {
       els.cncFilesStatus.textContent = label;
+    }
+    if (isUpload && state.z1UploadBusy) {
+      setZ1UploadStatus(label);
     }
     state.wasSdTransferActive = true;
   } else {
@@ -1042,6 +1191,39 @@ function syncSdTransferUi(status) {
   }
 }
 
+async function cancelActiveSdUpload() {
+  if (state.sdUploadCancelling) return;
+  const btnCancel = queryRole("btn-cancel-sd-upload");
+  state.sdUploadCancelling = true;
+  if (btnCancel) {
+    btnCancel.disabled = true;
+    btnCancel.textContent = "Cancelling…";
+  }
+  try {
+    const res = await fetch(resolveApiUrl("/api/z1/jobs/cancel"), {
+      method: "POST",
+      headers: buildAuthHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+    }
+    if (state.z1UploadBusy) {
+      setZ1UploadStatus("Cancelling upload on Makera Z1…");
+    }
+    showControlToast("Upload cancellation requested", "ok", 2500);
+    scheduleNextPoll(350);
+  } catch (err) {
+    state.sdUploadCancelling = false;
+    if (btnCancel) {
+      btnCancel.disabled = false;
+      btnCancel.textContent = "✕ Cancel Upload";
+    }
+    showControlToast(`Cancel upload failed: ${err?.message || err}`, "error", 3500);
+    scheduleNextPoll(500);
+  }
+}
+
 function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null) {
   const conn = status.connection || {};
   const mach = status.machine || {};
@@ -1060,11 +1242,13 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
   const sdFilename = String(mach.sd_filename || "").trim();
   const sdBase = baseFilename(sdFilename).toLowerCase();
   const loadedBase = jobLoaded ? baseFilename(job.filename).toLowerCase() : "";
-  const xferActive = Boolean(status.sd_transfer?.active);
+  const downloadXferActive = Boolean(
+    status.sd_transfer?.active && String(status.sd_transfer?.direction || "").toLowerCase() !== "upload"
+  );
   const showSdBanner =
     Boolean(sdBase) &&
     ((conn.mode === "live" && Boolean(conn.connected)) || conn.mode === "demo") &&
-    (!jobLoaded || loadedBase !== sdBase || state.sdDownloadBusy || xferActive);
+    (!jobLoaded || loadedBase !== sdBase || state.sdDownloadBusy || downloadXferActive);
 
   if (showSdBanner) {
     els.sdMismatchBanner.hidden = false;
@@ -1079,7 +1263,7 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
   if (isWaitingTool) {
     els.heroCard.classList.add("is-tool-alert");
     const tNum = ntc.next_tool_number ?? mach.target_tool ?? mach.active_tool ?? "?";
-    const tName = ntc.next_tool_name || `Tool T${tNum}`;
+    const tName = ntc.next_tool_name || (tNum === 0 ? "Wireless Probe" : `Tool T${tNum}`);
     els.heroAlertText.textContent = `🔧 TOOL CHANGE NOW — Insert T${tNum} (${tName})`;
     els.heroEyebrow.textContent = "ACTION REQUIRED AT MAKERA Z1";
     els.heroCountdown.textContent = `SWAP T${tNum}`;
@@ -1136,7 +1320,7 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
         : "Countdown to Job Finish · Zero manual swaps remaining";
 
     const activeSeg = segs.find((s) => s.status === "active") || segs[segs.length - 1];
-    const activeToolNum = mach.active_tool > 0 ? mach.active_tool : activeSeg?.tool_number ?? "—";
+    const activeToolNum = mach.active_tool >= 0 ? mach.active_tool : activeSeg?.tool_number ?? "—";
     const resolvedToolName = job.active_tool_name || activeSeg?.tool_name || "";
     els.heroToolBadge.textContent = `FINAL: T${activeToolNum}`;
     els.heroRemainingSwaps.textContent = "0 tool changes left";
@@ -1155,7 +1339,7 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
     els.heroEtaClock.textContent = sdFilename
       ? `Running ${baseFilename(sdFilename)} on Z1 — click Load Active Job from CNC above for exact tool-change countdowns!`
       : "Connect to your Makera Z1 on Wi-Fi or load an .NC file below.";
-    els.heroToolBadge.textContent = mach.active_tool > 0 ? `T${mach.active_tool}` : "T—";
+    els.heroToolBadge.textContent = mach.active_tool >= 0 ? `T${mach.active_tool}` : "T—";
     els.heroRemainingSwaps.textContent = "Load .NC for tool schedule";
     els.heroToolName.textContent = sdTitle || "Ready to Monitor";
     els.heroNextOpName.textContent =
@@ -5913,6 +6097,9 @@ async function submitZ1DirectJob(startJob) {
       );
       ingestStatus(backend.getStatus());
     } else {
+      if (state.pollTimerId !== null) {
+        scheduleNextPoll(600);
+      }
       let res;
       if (pickedFile) {
         const fd = new FormData();
@@ -5956,6 +6143,9 @@ async function submitZ1DirectJob(startJob) {
         });
       }
       const data = await res.json().catch(() => ({}));
+      if (data.cancelled) {
+        throw new Error(data.detail || data.error || "Upload cancelled");
+      }
       if (!res.ok || data.ok === false) {
         throw new Error(data.detail || data.error || `HTTP ${res.status}`);
       }
@@ -6056,6 +6246,7 @@ function initStandaloneAndUploadUi() {
   }
   queryRole("btn-z1-upload-only")?.addEventListener("click", () => submitZ1DirectJob(false));
   queryRole("btn-z1-upload-start")?.addEventListener("click", () => submitZ1DirectJob(true));
+  queryRole("btn-cancel-sd-upload")?.addEventListener("click", () => cancelActiveSdUpload());
 
   syncStandaloneUi();
 }

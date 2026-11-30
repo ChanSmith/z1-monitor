@@ -230,4 +230,145 @@ class Z1OfflineEndpointTest {
         assertEquals("Server unreachable", model.line1Text)
         assertEquals("z1.example.com:8443", model.line2Text)
     }
+
+    @Test
+    fun parseSummaryExtractsCompactUploadAndDownloadTransferFields() {
+        val ulJson = """
+            {
+              "m": true,
+              "st": "Idle",
+              "pct": 0,
+              "job": "",
+              "rem": 0,
+              "xfer": true,
+              "xfer_dir": "ul",
+              "xfer_pct": 42,
+              "xfer_file": "eagle_coin_relief.nc",
+              "xfer_stage": "uploading",
+              "xfer_done": 1310720,
+              "xfer_tot": 3145728
+            }
+        """.trimIndent()
+        val ulSnap = Z1SummaryClient.parseSummary(ulJson, viaRemote = false)
+        assertTrue(ulSnap.xferActive)
+        assertEquals("upload", ulSnap.xferDir)
+        assertEquals("uploading", ulSnap.xferStage)
+        assertEquals("eagle_coin_relief.nc", ulSnap.xferFile)
+        assertEquals(42, ulSnap.xferPct)
+        assertEquals(1_310_720L, ulSnap.xferBytesDone)
+        assertEquals(3_145_728L, ulSnap.xferBytesTotal)
+        assertTrue(ulSnap.xferCancelable)
+
+        val dlJson = """
+            {
+              "m": true,
+              "st": "Idle",
+              "pct": 0,
+              "job": "",
+              "rem": 0,
+              "xfer": true,
+              "xfer_dir": "dl",
+              "xfer_pct": 65,
+              "xfer_file": "reverse_40mm.nc",
+              "xfer_stage": "downloading",
+              "xfer_done": 655360,
+              "xfer_tot": 1048576
+            }
+        """.trimIndent()
+        val dlSnap = Z1SummaryClient.parseSummary(dlJson, viaRemote = false)
+        assertTrue(dlSnap.xferActive)
+        assertEquals("download", dlSnap.xferDir)
+        assertEquals("downloading", dlSnap.xferStage)
+        assertEquals("reverse_40mm.nc", dlSnap.xferFile)
+        assertEquals(65, dlSnap.xferPct)
+        assertFalse(dlSnap.xferCancelable)
+
+        val statusStyleJson = """
+            {
+              "m": true,
+              "st": "Idle",
+              "sd_transfer": {
+                "active": true,
+                "direction": "upload",
+                "stage": "starting",
+                "filename": "medallion.nc",
+                "bytes_transferred": 2097152,
+                "bytes_total": 2097152,
+                "pct": 100.0,
+                "cancelable": false
+              }
+            }
+        """.trimIndent()
+        val stSnap = Z1SummaryClient.parseSummary(statusStyleJson, viaRemote = false)
+        assertTrue(stSnap.xferActive)
+        assertEquals("upload", stSnap.xferDir)
+        assertEquals("starting", stSnap.xferStage)
+        assertEquals("medallion.nc", stSnap.xferFile)
+        assertEquals(100, stSnap.xferPct)
+        assertEquals(2_097_152L, stSnap.xferBytesDone)
+        assertFalse(stSnap.xferCancelable)
+    }
+
+    @Test
+    fun widgetShowsCompactUploadAndDownloadStatusWhenActive() {
+        val ulSnap = Z1SummarySnapshot(
+            reachable = true,
+            connected = true,
+            state = "Idle",
+            pct = 0,
+            job = "",
+            remSec = 0,
+            tcWait = false,
+            tcHas = false,
+            tcEtaSec = 0,
+            tcTool = 0,
+            xferActive = true,
+            xferDir = "upload",
+            xferStage = "uploading",
+            xferFile = "eagle_coin.nc",
+            xferPct = 42,
+            xferBytesDone = 1_310_720L,
+            xferBytesTotal = 3_145_728L,
+            xferCancelable = true,
+        )
+        val ulModel = Z1WidgetProvider.computeWidgetDisplay(
+            effectiveUrl = lanUrl,
+            use24h = false,
+            durFmt = Z1Prefs.FMT_HMS_LETTERS,
+            snap = ulSnap,
+        )
+        assertEquals("UL 42%", ulModel.stateText)
+        assertEquals("eagle_coin.nc", ulModel.jobText)
+        assertEquals("Uploading 42%", ulModel.line1Text)
+        assertEquals("1.25 / 3.00 MB", ulModel.line2Text)
+
+        val dlRunningSnap = Z1SummarySnapshot(
+            reachable = true,
+            connected = true,
+            state = "Run",
+            pct = 28,
+            job = "coin_v3.nc",
+            remSec = 600,
+            tcWait = false,
+            tcHas = false,
+            tcEtaSec = 0,
+            tcTool = 0,
+            xferActive = true,
+            xferDir = "download",
+            xferStage = "downloading",
+            xferFile = "coin_v3.nc",
+            xferPct = 65,
+            xferBytesDone = 681_574L,
+            xferBytesTotal = 1_048_576L,
+            xferCancelable = false,
+        )
+        val dlRunModel = Z1WidgetProvider.computeWidgetDisplay(
+            effectiveUrl = lanUrl,
+            use24h = true,
+            durFmt = Z1Prefs.FMT_HMS_LETTERS,
+            snap = dlRunningSnap,
+        )
+        assertEquals("RUN · 28% · DL 65%", dlRunModel.stateText)
+        assertEquals("coin_v3.nc", dlRunModel.jobText)
+    }
 }

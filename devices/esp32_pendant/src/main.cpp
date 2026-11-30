@@ -38,6 +38,7 @@ constexpr uint16_t MONITOR_DEFAULT_PORT = 8421;
 constexpr uint16_t MONITOR_NOTIFY_UDP_PORT = 8422;
 
 // Adaptive z1-monitor PC HTTP polling tiers (GET /api/monitor/status?ui=0 with X-Z1-UI: 0):
+constexpr uint32_t MON_POLL_TRANSFER_MS = 1500;     // 1.5s during active SD upload/download
 constexpr uint32_t MON_POLL_NEAR_SWAP_MS = 8000;    // 8s near tool swap / Hold / Tool / final 30s
 constexpr uint32_t MON_POLL_STEADY_RUN_MS = 60000;  // 60s during steady Run
 constexpr uint32_t MON_POLL_IDLE_MS = 180000;       // 180s when Idle / no active job
@@ -143,6 +144,14 @@ struct MonitorEnrichment {
     String tcName;
     String tcNextOpName;
     int tcLeft = 0;
+
+    bool xferActive = false;
+    String xferDirection;
+    String xferStage;
+    String xferFilename;
+    float xferPct = 0.0f;
+    uint32_t xferBytesDone = 0;
+    uint32_t xferBytesTotal = 0;
 
     std::vector<RawToolStage> tools;
     std::vector<RawTimelineSeg> segments;
@@ -716,11 +725,15 @@ uint32_t computeAdaptiveMonitorPollMs(
     bool tcWait,
     bool tcHas,
     int liveTcEtaSec,
-    int liveRemSec
+    int liveRemSec,
+    bool xferActive
 ) {
     if (!monOnline) {
         const bool bootRetryWindow = (monPollsCount.load(std::memory_order_relaxed) < 3U);
         return (monEverAttempted && !bootRetryWindow) ? MON_POLL_OFFLINE_MS : 5000U;
+    }
+    if (xferActive) {
+        return MON_POLL_TRANSFER_MS; // 1.5 s live SD transfer updates
     }
     String st = effState;
     st.toLowerCase();
@@ -841,6 +854,16 @@ display_ui::UiSnapshot buildUiSnapshotFromInputs(
     snap.tcTool = targetTool;
     snap.tcName = mon.tcName;
     snap.tcLeft = mon.tcLeft;
+
+    snap.xferActive = mon.online && mon.xferActive;
+    if (snap.xferActive) {
+        snap.xferDirection = mon.xferDirection;
+        snap.xferStage = mon.xferStage;
+        snap.xferFilename = mon.xferFilename;
+        snap.xferPct = constrain(mon.xferPct, 0.0f, 100.0f);
+        snap.xferBytesDone = mon.xferBytesDone;
+        snap.xferBytesTotal = mon.xferBytesTotal;
+    }
 
     const time_t nowUtc = getCurrentUtcEpoch(nowMs);
     if (nowUtc > 1700000000) {
@@ -1199,7 +1222,7 @@ display_ui::UiSnapshot makeUiSnapshot(uint32_t nowMs) {
 
     const uint32_t nextMonInterval = computeAdaptiveMonitorPollMs(
         mon.online, mon.everAttempted, snap.effectiveState,
-        snap.tcWait, snap.tcHas, snap.tcEtaSec, snap.remSec);
+        snap.tcWait, snap.tcHas, snap.tcEtaSec, snap.remSec, snap.xferActive);
     activeMonPollIntervalMs.store(nextMonInterval, std::memory_order_release);
 
     const bool nearToolOrHold = snap.tcWait ||
@@ -1336,7 +1359,7 @@ void tickPowerManagement(uint32_t nowMs, const display_ui::UiSnapshot& snap) {
     }
 
     const uint32_t stationarySec = (nowMs - lastActivityMs) / 1000U;
-    const bool cncBusy = urgentCnc ||
+    const bool cncBusy = urgentCnc || snap.xferActive ||
                          (stLow == "run" || stLow == "tool" || stLow == "hold" ||
                           stLow == "pause" || stLow == "door");
 
@@ -1560,6 +1583,15 @@ void buildMonitorStatusFilter(JsonDocument& filter) {
     filter["segments"][0]["scaled_remaining_sec"] = true;
     filter["segments"][0]["progress_pct"] = true;
     filter["segments"][0]["status"] = true;
+
+    filter["sd_transfer"]["active"] = true;
+    filter["sd_transfer"]["direction"] = true;
+    filter["sd_transfer"]["stage"] = true;
+    filter["sd_transfer"]["filename"] = true;
+    filter["sd_transfer"]["pct"] = true;
+    filter["sd_transfer"]["bytes_transferred"] = true;
+    filter["sd_transfer"]["bytes_downloaded"] = true;
+    filter["sd_transfer"]["bytes_total"] = true;
 }
 
 // Non-blocking UDP :8422 listener on Core 0 for z1-monitor big-change push events.
@@ -1808,6 +1840,23 @@ void monitorEnrichmentTask(void* /* param */) {
                             seg.progressPct = s["progress_pct"] | 0.0f;
                             seg.status = s["status"] | "upcoming";
                             parsed.segments.push_back(seg);
+                        }
+
+                        JsonObject xfer = doc["sd_transfer"];
+                        parsed.xferActive = xfer["active"] | false;
+                        if (parsed.xferActive) {
+                            parsed.xferDirection = xfer["direction"] | "download";
+                            parsed.xferStage = xfer["stage"] | "";
+                            if (!xfer["filename"].isNull()) {
+                                parsed.xferFilename = xfer["filename"].as<String>();
+                            }
+                            parsed.xferPct = constrain(xfer["pct"] | 0.0f, 0.0f, 100.0f);
+                            uint32_t bytesDone = xfer["bytes_transferred"] | 0U;
+                            if (bytesDone == 0U) {
+                                bytesDone = xfer["bytes_downloaded"] | 0U;
+                            }
+                            parsed.xferBytesDone = bytesDone;
+                            parsed.xferBytesTotal = xfer["bytes_total"] | 0U;
                         }
 
                         setMonitorEnrichmentCopy(parsed);

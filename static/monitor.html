@@ -80,6 +80,28 @@
         </div>
       </div>
 
+      <!-- Live Bidirectional SD Transfer Progress Banner (Download from Z1 SD or Upload to Z1 SD) -->
+      <div class="sd-transfer-banner" data-role="sd-transfer-banner" hidden>
+        <div class="sd-transfer-top">
+          <div class="sd-transfer-info">
+            <span class="sd-transfer-icon" data-role="sd-transfer-icon" aria-hidden="true">⬇</span>
+            <div class="sd-transfer-text">
+              <div class="sd-transfer-headline" data-role="sd-transfer-headline">Downloading from Z1 SD…</div>
+              <div class="sd-transfer-meta" data-role="sd-transfer-meta">0% · 0/0 blocks</div>
+            </div>
+          </div>
+          <div class="sd-transfer-actions">
+            <span class="sd-transfer-pct" data-role="sd-transfer-pct">0%</span>
+            <button type="button" class="btn btn-sm btn-danger" data-role="btn-cancel-sd-upload" hidden>
+              ✕ Cancel Upload
+            </button>
+          </div>
+        </div>
+        <div class="sd-transfer-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-role="sd-transfer-bar">
+          <div class="sd-transfer-bar-fill" data-role="sd-transfer-bar-fill" style="width:0%;"></div>
+        </div>
+      </div>
+
       <!-- Active CNC SD File Unpaired Banner (1-click load directly from CNC) -->
       <div class="sd-mismatch-banner" id="sdMismatchBanner" hidden>
         <div class="sd-mismatch-info">

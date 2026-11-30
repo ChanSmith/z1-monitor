@@ -687,6 +687,15 @@ uint64_t hashSnapshot(const UiSnapshot& snap) {
     h = fnvMixStr(h, snap.tcName);
     mixVal(snap.tcLeft);
     h = fnvMixStr(h, snap.tcFinishWallStr);
+    mixVal(snap.xferActive);
+    if (snap.xferActive) {
+        h = fnvMixStr(h, snap.xferDirection);
+        h = fnvMixStr(h, snap.xferStage);
+        h = fnvMixStr(h, snap.xferFilename);
+        mixVal(static_cast<int32_t>(snap.xferPct * 10.0f));
+        mixVal(snap.xferBytesDone);
+        mixVal(snap.xferBytesTotal);
+    }
     mixVal(static_cast<uint32_t>(snap.tools.size()));
     for (const auto& t : snap.tools) {
         mixVal(t.toolNumber);
@@ -1135,6 +1144,108 @@ void drawAnnotatedTimelineBar(const UiSnapshot& snap, bool isToolWait, const Str
     if (rightCap.length() > 0 && (barX + barW - rightCapW) >= lastFlagRight) {
         drawRightText(rightCap, barX + barW, 277, 2, COL_SUB);
     }
+}
+
+String formatBytesCompactPendant(uint32_t bytes) {
+    char buf[24];
+    if (bytes >= 1048576U) {
+        std::snprintf(buf, sizeof(buf), "%.2fMB", static_cast<double>(bytes) / 1048576.0);
+    } else if (bytes >= 1024U) {
+        std::snprintf(buf, sizeof(buf), "%.0fKB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%uB", static_cast<unsigned>(bytes));
+    }
+    return String(buf);
+}
+
+// Crisp bottom-bar live SD Upload/Download progress banner (x: 6..786, y: 268..315, clears corner dots at x=802)
+void drawTransferBannerBar(const UiSnapshot& snap) {
+    constexpr int16_t boxX = 6;
+    constexpr int16_t boxY = 268;
+    constexpr int16_t boxW = 780;
+    constexpr int16_t boxH = 48;
+
+    String dirLow = snap.xferDirection;
+    dirLow.toLowerCase();
+    String stageLow = snap.xferStage;
+    stageLow.toLowerCase();
+    const bool isUpload = (dirLow == "upload" || dirLow == "ul");
+
+    const char* badgeLbl = "DOWNLOADING";
+    uint16_t accentCol = COL_CYAN;
+    if (stageLow == "checking_md5") {
+        badgeLbl = "CHECKING MD5";
+        accentCol = COL_AMBER;
+    } else if (stageLow == "starting") {
+        badgeLbl = "STARTING JOB";
+        accentCol = COL_GREEN;
+    } else if (isUpload || stageLow == "uploading") {
+        badgeLbl = "UPLOADING";
+        accentCol = COL_AMBER;
+    }
+
+    canvas->fillRoundRect(boxX, boxY, boxW, boxH, 7, COL_CARD);
+    canvas->drawRoundRect(boxX, boxY, boxW, boxH, 7, accentCol);
+
+    // Direction/stage pill on left
+    const String badgeStr(badgeLbl);
+    const int16_t badgeInkW = textInkWidth(badgeStr.length(), 2);
+    const int16_t pillW = static_cast<int16_t>(badgeInkW + 12);
+    const int16_t pillX = static_cast<int16_t>(boxX + 6);
+    const int16_t pillY = static_cast<int16_t>(boxY + 4);
+    constexpr int16_t pillH = 22;
+    canvas->fillRoundRect(pillX, pillY, pillW, pillH, 5, accentCol);
+    canvas->setTextSize(2);
+    canvas->setTextColor(COL_BG);
+    canvas->setCursor(static_cast<int16_t>(pillX + 6), static_cast<int16_t>(pillY + 4));
+    canvas->print(badgeStr);
+
+    // Right side: percentage + transferred/total bytes
+    const float pctClamped = constrain(snap.xferPct, 0.0f, 100.0f);
+    char rightBuf[48];
+    if (snap.xferBytesTotal > 0U) {
+        if (snap.xferBytesTotal >= 1048576U) {
+            std::snprintf(rightBuf, sizeof(rightBuf), "%.0f%% %.2f/%.2fMB",
+                          pctClamped,
+                          static_cast<double>(snap.xferBytesDone) / 1048576.0,
+                          static_cast<double>(snap.xferBytesTotal) / 1048576.0);
+        } else {
+            std::snprintf(rightBuf, sizeof(rightBuf), "%.0f%% %s/%s",
+                          pctClamped,
+                          formatBytesCompactPendant(snap.xferBytesDone).c_str(),
+                          formatBytesCompactPendant(snap.xferBytesTotal).c_str());
+        }
+    } else {
+        std::snprintf(rightBuf, sizeof(rightBuf), "%.0f%%", pctClamped);
+    }
+    const String rightStr(rightBuf);
+    const int16_t rightX = static_cast<int16_t>(boxX + boxW - 8);
+    const int16_t rightW = textInkWidth(rightStr.length(), 2);
+    drawRightText(rightStr, rightX, static_cast<int16_t>(boxY + 8), 2, accentCol);
+
+    // Filename in the middle
+    const int16_t fileX = static_cast<int16_t>(pillX + pillW + 8);
+    const int16_t availPx = static_cast<int16_t>((rightX - rightW) - fileX - 8);
+    if (availPx >= 24) {
+        const size_t maxCols = static_cast<size_t>(availPx / 12);
+        String fname = snap.xferFilename.length() > 0 ? sanitizeAscii(snap.xferFilename) : String("SD Transfer");
+        canvas->setTextSize(2);
+        canvas->setTextColor(COL_TEXT);
+        canvas->setCursor(fileX, static_cast<int16_t>(boxY + 8));
+        canvas->print(truncateStr(fname, maxCols));
+    }
+
+    // Crisp full-width progress bar along bottom of banner
+    constexpr int16_t barX = boxX + 8;
+    constexpr int16_t barY = boxY + 31;
+    constexpr int16_t barW = boxW - 16;
+    constexpr int16_t barH = 12;
+    canvas->fillRoundRect(barX, barY, barW, barH, 4, COL_BAR_BG);
+    const int16_t fillW = static_cast<int16_t>(std::lround(((barW - 2) * pctClamped) / 100.0f));
+    if (fillW > 2) {
+        canvas->fillRoundRect(barX + 1, barY + 1, fillW, barH - 2, 3, accentCol);
+    }
+    canvas->drawRoundRect(barX, barY, barW, barH, 4, COL_BORDER);
 }
 
 } // namespace
@@ -2041,31 +2152,48 @@ void renderUi(const UiSnapshot& snap, uint32_t /* nowMs */, bool force) {
     } else {
         // Standalone Z1 link without PC timeline loaded
         canvas->setTextSize(2);
-        canvas->setTextColor(snap.z1Connected ? COL_SUB : COL_MUTED);
-        canvas->setCursor(306, 76);
-        if (snap.z1Connected) {
-            if (snap.activeTool >= 0) {
-                String tDesc = snap.activeToolName.length() > 0
-                    ? cleanToolOrOpStr(snap.activeToolName)
-                    : ("Active Spindle Tool T" + String(snap.activeTool));
-                canvas->print(truncateStr(tDesc, 42));
-            } else {
-                canvas->print("Connected to Makera Z1 CNC");
-            }
-            canvas->setTextColor(COL_MUTED);
+        if (snap.xferActive) {
+            String dirLow = snap.xferDirection;
+            dirLow.toLowerCase();
+            const bool isUl = (dirLow == "upload" || dirLow == "ul");
+            canvas->setTextColor(isUl ? COL_AMBER : COL_CYAN);
+            canvas->setCursor(306, 76);
+            canvas->print(isUl ? "Uploading job to Z1 SD Card..." : "Downloading .nc from Z1 SD Card...");
+            canvas->setTextColor(COL_SUB);
             canvas->setCursor(306, 116);
-            canvas->print(snap.monOnline
-                ? "Load .nc job in z1-monitor for timeline"
-                : "Connect z1-monitor PC for tool schedule");
+            String fDisp = snap.xferFilename.length() > 0 ? sanitizeAscii(snap.xferFilename) : String("SD Transfer");
+            canvas->print(truncateStr(fDisp, 42));
         } else {
-            canvas->print("Waiting for Makera Z1 or z1-monitor...");
+            canvas->setTextColor(snap.z1Connected ? COL_SUB : COL_MUTED);
+            canvas->setCursor(306, 76);
+            if (snap.z1Connected) {
+                if (snap.activeTool >= 0) {
+                    String tDesc = snap.activeToolName.length() > 0
+                        ? cleanToolOrOpStr(snap.activeToolName)
+                        : ("Active Spindle Tool T" + String(snap.activeTool));
+                    canvas->print(truncateStr(tDesc, 42));
+                } else {
+                    canvas->print("Connected to Makera Z1 CNC");
+                }
+                canvas->setTextColor(COL_MUTED);
+                canvas->setCursor(306, 116);
+                canvas->print(snap.monOnline
+                    ? "Load .nc job in z1-monitor for timeline"
+                    : "Connect z1-monitor PC for tool schedule");
+            } else {
+                canvas->print("Waiting for Makera Z1 or z1-monitor...");
+            }
         }
     }
 
     // ========================================================================
-    // Zone 3 — Bottom Annotated Tool Timeline + Bottom-Right Stacked Dots
+    // Zone 3 — Bottom Annotated Tool Timeline (or Live SD Transfer Banner) + Stacked Dots
     // ========================================================================
-    drawAnnotatedTimelineBar(snap, isToolWait, stLow);
+    if (snap.xferActive) {
+        drawTransferBannerBar(snap);
+    } else {
+        drawAnnotatedTimelineBar(snap, isToolWait, stLow);
+    }
     drawCornerStatusDots(snap, isToolWait, stLow);
 
     flushCanvasToRgb();

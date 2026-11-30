@@ -57,6 +57,14 @@ data class Z1SummarySnapshot(
     val wx: Double = 0.0,
     val wy: Double = 0.0,
     val wz: Double = 0.0,
+    val xferActive: Boolean = false,
+    val xferDir: String = "",        // "upload" | "download"
+    val xferStage: String = "",      // "uploading" | "downloading" | "checking_md5" | "starting"
+    val xferFile: String = "",
+    val xferPct: Int = 0,
+    val xferBytesDone: Long = 0L,
+    val xferBytesTotal: Long = 0L,
+    val xferCancelable: Boolean = false,
     val tools: List<Z1ToolSummary> = emptyList(),
     val ops: List<Z1OpSummary> = emptyList(),
     val viaRemote: Boolean = false,
@@ -593,6 +601,70 @@ object Z1SummaryClient {
         val connected = obj.optBoolean("m", false)
         val stateStr = obj.optString("st", "Idle")
         val defaultJogOk = connected && stateStr.lowercase(Locale.US) in setOf("idle", "check", "jog")
+
+        val sdXferObj = obj.optJSONObject("sd_transfer")
+        val xferActive: Boolean
+        val xferDir: String
+        val xferStage: String
+        val xferFile: String
+        val xferPct: Int
+        val xferBytesDone: Long
+        val xferBytesTotal: Long
+        val xferCancelable: Boolean
+
+        if (sdXferObj != null) {
+            xferActive = sdXferObj.optBoolean("active", false)
+            if (xferActive) {
+                val rawDir = sdXferObj.optString("direction", "download").trim().lowercase(Locale.US)
+                xferDir = if (rawDir == "upload" || rawDir == "ul") "upload" else "download"
+                xferStage = sdXferObj.optString("stage", "").trim().ifEmpty {
+                    if (xferDir == "upload") "uploading" else "downloading"
+                }
+                xferFile = if (sdXferObj.isNull("filename")) "" else sdXferObj.optString("filename", "")
+                xferPct = Math.round(sdXferObj.optDouble("pct", 0.0)).toInt().coerceIn(0, 100)
+                val doneTrans = sdXferObj.optLong("bytes_transferred", -1L)
+                xferBytesDone = (if (doneTrans >= 0L) doneTrans else sdXferObj.optLong("bytes_downloaded", 0L))
+                    .coerceAtLeast(0L)
+                xferBytesTotal = sdXferObj.optLong("bytes_total", 0L).coerceAtLeast(0L)
+                xferCancelable = sdXferObj.optBoolean("cancelable", false)
+            } else {
+                xferDir = ""
+                xferStage = ""
+                xferFile = ""
+                xferPct = 0
+                xferBytesDone = 0L
+                xferBytesTotal = 0L
+                xferCancelable = false
+            }
+        } else {
+            xferActive = obj.optBoolean("xfer", false)
+            if (xferActive) {
+                val rawDir = obj.optString("xfer_dir", "dl").trim().lowercase(Locale.US)
+                xferDir = if (rawDir == "ul" || rawDir == "upload") "upload" else "download"
+                xferStage = obj.optString("xfer_stage", "").trim().ifEmpty {
+                    if (xferDir == "upload") "uploading" else "downloading"
+                }
+                xferFile = obj.optString("xfer_file", "")
+                xferPct = obj.optInt("xfer_pct", 0).coerceIn(0, 100)
+                xferBytesDone = obj.optLong("xfer_done", 0L).coerceAtLeast(0L)
+                xferBytesTotal = obj.optLong("xfer_tot", 0L).coerceAtLeast(0L)
+                val stageLow = xferStage.lowercase(Locale.US)
+                xferCancelable = if (obj.has("xfer_cancelable")) {
+                    obj.optBoolean("xfer_cancelable", false)
+                } else {
+                    xferDir == "upload" && stageLow != "starting" && stageLow != "completed"
+                }
+            } else {
+                xferDir = ""
+                xferStage = ""
+                xferFile = ""
+                xferPct = 0
+                xferBytesDone = 0L
+                xferBytesTotal = 0L
+                xferCancelable = false
+            }
+        }
+
         return Z1SummarySnapshot(
             reachable = true,
             connected = connected,
@@ -619,6 +691,14 @@ object Z1SummaryClient {
             wx = obj.optDouble("wx", 0.0),
             wy = obj.optDouble("wy", 0.0),
             wz = obj.optDouble("wz", 0.0),
+            xferActive = xferActive,
+            xferDir = xferDir,
+            xferStage = xferStage,
+            xferFile = xferFile,
+            xferPct = xferPct,
+            xferBytesDone = xferBytesDone,
+            xferBytesTotal = xferBytesTotal,
+            xferCancelable = xferCancelable,
             tools = toolsList,
             ops = opsList,
             viaRemote = viaRemote,
@@ -953,10 +1033,10 @@ object Z1SummaryClient {
         }
     }
 
-    private fun tryPostActionLan(lanUrl: String, payload: JSONObject): Z1ActionResult {
+    private fun tryPostPathLan(lanUrl: String, path: String, payload: JSONObject): Z1ActionResult {
         return try {
             val (code, body) = postJson(
-                fullUrl = "$lanUrl/api/monitor/machine-action",
+                fullUrl = "$lanUrl$path",
                 payload = payload,
                 connectTimeoutMs = 1500,
                 readTimeoutMs = 2500,
@@ -975,10 +1055,11 @@ object Z1SummaryClient {
         }
     }
 
-    private fun tryPostActionRemote(
+    private fun tryPostPathRemote(
         context: Context,
         remoteUrl: String,
         pinnedFp: String,
+        path: String,
         payload: JSONObject,
     ): Z1ActionResult {
         if (remoteUrl.isEmpty() || pinnedFp.length != 64) {
@@ -993,7 +1074,7 @@ object Z1SummaryClient {
                 return Z1ActionResult(ok = false, message = "Remote auth failed", httpCode = 401)
             }
             var (code, body) = postJson(
-                fullUrl = "$remoteUrl/api/monitor/machine-action",
+                fullUrl = "$remoteUrl$path",
                 payload = payload,
                 pinnedFp = pinnedFp,
                 bearerToken = token,
@@ -1007,7 +1088,7 @@ object Z1SummaryClient {
                     return Z1ActionResult(ok = false, message = "Remote key rejected/revoked", httpCode = 401)
                 }
                 val retry = postJson(
-                    fullUrl = "$remoteUrl/api/monitor/machine-action",
+                    fullUrl = "$remoteUrl$path",
                     payload = payload,
                     pinnedFp = pinnedFp,
                     bearerToken = token,
@@ -1031,7 +1112,7 @@ object Z1SummaryClient {
         }
     }
 
-    fun sendMachineAction(context: Context, payload: JSONObject): Z1ActionResult {
+    private fun postPathWithRouting(context: Context, path: String, payload: JSONObject): Z1ActionResult {
         val lanUrl = Z1Prefs.getServerUrl(context)
         val remoteUrl = Z1Prefs.getRemoteUrl(context)
         val pinnedFp = Z1Prefs.getPinnedFingerprint(context)
@@ -1053,9 +1134,9 @@ object Z1SummaryClient {
         )
 
         val primaryRes = if (plan.primaryMode == Z1Prefs.ENDPOINT_REMOTE) {
-            tryPostActionRemote(context, remoteUrl, pinnedFp, payload)
+            tryPostPathRemote(context, remoteUrl, pinnedFp, path, payload)
         } else {
-            tryPostActionLan(lanUrl, payload)
+            tryPostPathLan(lanUrl, path, payload)
         }
         // Only fall back on transport failure (httpCode == 0), never duplicate an HTTP 409/400 command
         if (primaryRes.ok || primaryRes.httpCode != 0) {
@@ -1063,12 +1144,20 @@ object Z1SummaryClient {
         }
         if (plan.fallbackMode != null) {
             return if (plan.fallbackMode == Z1Prefs.ENDPOINT_REMOTE) {
-                tryPostActionRemote(context, remoteUrl, pinnedFp, payload)
+                tryPostPathRemote(context, remoteUrl, pinnedFp, path, payload)
             } else {
-                tryPostActionLan(lanUrl, payload)
+                tryPostPathLan(lanUrl, path, payload)
             }
         }
         return primaryRes
+    }
+
+    fun sendMachineAction(context: Context, payload: JSONObject): Z1ActionResult {
+        return postPathWithRouting(context, "/api/monitor/machine-action", payload)
+    }
+
+    fun cancelActiveUpload(context: Context): Z1ActionResult {
+        return postPathWithRouting(context, "/api/z1/jobs/cancel", JSONObject())
     }
 
     fun listPairedKeys(lanBaseUrl: String): List<PairedKeyEntry>? {
@@ -1401,5 +1490,30 @@ object Z1SummaryClient {
     fun formatWallClockOffset(offsetSec: Int, use24h: Boolean): String {
         val targetMs = System.currentTimeMillis() + offsetSec.coerceAtLeast(0) * 1000L
         return formatWallClockAt(targetMs, use24h)
+    }
+
+    fun formatBytesCompact(bytes: Long): String {
+        val b = bytes.coerceAtLeast(0L)
+        return when {
+            b >= 1_048_576L -> String.format(Locale.US, "%.2f MB", b.toDouble() / 1_048_576.0)
+            b >= 1_024L -> String.format(Locale.US, "%.0f KB", b.toDouble() / 1_024.0)
+            else -> "$b B"
+        }
+    }
+
+    fun formatTransferBytes(doneBytes: Long, totalBytes: Long): String {
+        if (totalBytes <= 0L) {
+            return if (doneBytes > 0L) formatBytesCompact(doneBytes) else ""
+        }
+        return if (totalBytes >= 1_048_576L) {
+            String.format(
+                Locale.US,
+                "%.2f / %.2f MB",
+                doneBytes.coerceAtLeast(0L).toDouble() / 1_048_576.0,
+                totalBytes.toDouble() / 1_048_576.0,
+            )
+        } else {
+            "${formatBytesCompact(doneBytes)} / ${formatBytesCompact(totalBytes)}"
+        }
     }
 }

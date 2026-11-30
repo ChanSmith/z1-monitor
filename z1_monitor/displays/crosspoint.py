@@ -591,6 +591,31 @@ def _sanitize_no_m6(text: str) -> str:
     return _M6_JARGON_RE.sub("Tool Change", str(text or ""))
 
 
+def _format_crosspoint_transfer_bytes(done_bytes: int, total_bytes: int) -> str:
+    done = max(0, int(done_bytes or 0))
+    total = max(0, int(total_bytes or 0))
+    if total >= 1024 * 1024:
+        return f"{done / (1024.0 * 1024.0):.1f}/{total / (1024.0 * 1024.0):.1f} MB"
+    if total >= 1024:
+        return f"{done / 1024.0:.0f}/{total / 1024.0:.0f} KB"
+    if total > 0:
+        return f"{done}/{total} B"
+    if done >= 1024 * 1024:
+        return f"{done / (1024.0 * 1024.0):.1f} MB"
+    if done >= 1024:
+        return f"{done / 1024.0:.0f} KB"
+    if done > 0:
+        return f"{done} B"
+    return ""
+
+
+def _resolve_transfer_display_name(sd_xfer: Any, fallback: str = "CNC file") -> str:
+    raw = str(getattr(sd_xfer, "filename", None) or getattr(sd_xfer, "sd_path", None) or "").strip()
+    if raw:
+        raw = raw.replace("\\", "/").split("/")[-1].strip()
+    return _sanitize_no_m6(raw or fallback)
+
+
 def _build_crosspoint_catalog(
     status: MonitorStatus | Mapping[str, Any],
     request_base: str,
@@ -688,23 +713,52 @@ def _build_crosspoint_catalog(
         }
     )
 
-    # Row 3: Force Reload .NC Action (triggered via CrossPoint catalog 'Fetch')
+    # Row 3: Force Reload .NC Action / Live Bidirectional SD Transfer Status
     target_fname = (mach.sd_filename or (job.filename if job.loaded else "") or "").strip()
+    source_lbl = _sanitize_no_m6(str(job.source or "none"))
+    reload_author = "Press Fetch to re-download .nc from machine"
     if sd_xfer.active:
-        xfer_fname = _sanitize_no_m6(sd_xfer.filename or "CNC file")
-        reload_title = f"[SYNCING {sd_xfer.pct:.0f}%] Reloading {xfer_fname}"
+        xfer_fname = _resolve_transfer_display_name(sd_xfer, fallback="CNC file")
+        is_upload = str(sd_xfer.direction or "").strip().lower() == "upload"
+        xfer_stage = str(sd_xfer.stage or "").strip().lower()
+        bytes_txt = _format_crosspoint_transfer_bytes(sd_xfer.bytes_downloaded, sd_xfer.bytes_total)
+        bytes_part = f" ({bytes_txt})" if bytes_txt else ""
+        if is_upload:
+            if xfer_stage == "checking_md5":
+                reload_title = f"[CHECKING MD5] {xfer_fname}"
+                reload_author = "Checking MD5 on Makera Z1 SD card"
+                reload_desc = (
+                    f"Source: {source_lbl} | Checking MD5 for {xfer_fname} on CNC SD"
+                    f"{bytes_part} (Generated {generated_str})"
+                )
+            elif xfer_stage == "starting":
+                reload_title = f"[STARTING] {xfer_fname}"
+                reload_author = "Starting uploaded job on Makera Z1"
+                reload_desc = (
+                    f"Source: {source_lbl} | Starting job {xfer_fname} on CNC SD"
+                    f"{bytes_part} (Generated {generated_str})"
+                )
+            else:
+                reload_title = f"[UPLOADING {sd_xfer.pct:.0f}%] {xfer_fname}"
+                reload_author = "Uploading .nc file to Makera Z1 SD card"
+                reload_desc = (
+                    f"Source: {source_lbl} | Uploading {sd_xfer.done_blocks}/{sd_xfer.total_blocks} blocks "
+                    f"({sd_xfer.pct:.0f}%){bytes_part} to CNC SD (Generated {generated_str})"
+                )
+        else:
+            reload_title = f"[SYNCING {sd_xfer.pct:.0f}%] Reloading {xfer_fname}"
+            reload_desc = (
+                f"Source: {source_lbl} | Downloading {sd_xfer.done_blocks}/{sd_xfer.total_blocks} blocks "
+                f"({sd_xfer.pct:.0f}%){bytes_part} from CNC SD (Generated {generated_str})"
+            )
     elif target_fname:
         reload_title = f"[ACTION] Force Reload .NC ({_sanitize_no_m6(target_fname)})"
-    else:
-        reload_title = "[ACTION] Force Reload .NC from CNC"
-
-    source_lbl = _sanitize_no_m6(str(job.source or "none"))
-    if sd_xfer.active:
         reload_desc = (
-            f"Source: {source_lbl} | Downloading {sd_xfer.done_blocks}/{sd_xfer.total_blocks} blocks "
-            f"({sd_xfer.pct:.0f}%) from CNC SD (Generated {generated_str})"
+            f"Source: {source_lbl} | Select & press Fetch to pull fresh .nc from CNC SD "
+            f"(Generated {generated_str})"
         )
     else:
+        reload_title = "[ACTION] Force Reload .NC from CNC"
         reload_desc = (
             f"Source: {source_lbl} | Select & press Fetch to pull fresh .nc from CNC SD "
             f"(Generated {generated_str})"
@@ -713,7 +767,7 @@ def _build_crosspoint_catalog(
         {
             "id": "force-reload-nc",
             "title": reload_title,
-            "author": "Press Fetch to re-download .nc from machine",
+            "author": reload_author,
             "description": reload_desc,
             "details_url": f"{detail_url}?item=force-reload-nc",
             "details_format": "html",
@@ -771,6 +825,7 @@ def _build_crosspoint_detail_html(
     ntc = st_model.next_tool_change
     segs = st_model.segments
     tools = st_model.tools
+    sd_xfer = st_model.sd_transfer
     wpos = mach.wpos
     job_title = job.title or job.filename or mach.sd_filename or "None"
 
@@ -853,11 +908,46 @@ def _build_crosspoint_detail_html(
 
     ops_block = f"<ol>{''.join(rows_html)}</ol>" if rows_html else "<p>No .nc timeline loaded locally.</p>"
 
+    transfer_block = ""
+    if sd_xfer.active:
+        xfer_fname = _resolve_transfer_display_name(sd_xfer, fallback="CNC file")
+        is_upload = str(sd_xfer.direction or "").strip().lower() == "upload"
+        xfer_stage = str(sd_xfer.stage or "").strip().lower()
+        bytes_txt = _format_crosspoint_transfer_bytes(sd_xfer.bytes_downloaded, sd_xfer.bytes_total)
+        bytes_part = f", {bytes_txt}" if bytes_txt else ""
+        if is_upload:
+            if xfer_stage == "checking_md5":
+                transfer_block = (
+                    f"<p><b>SD Upload:</b> Checking MD5 on CNC SD for "
+                    f"<b>{html.escape(xfer_fname)}</b>"
+                    f"{html.escape(f' ({bytes_txt})' if bytes_txt else '')} "
+                    f"(Generated {html.escape(generated_str)})</p>"
+                )
+            elif xfer_stage == "starting":
+                transfer_block = (
+                    f"<p><b>SD Upload:</b> Starting job <b>{html.escape(xfer_fname)}</b> on CNC SD"
+                    f"{html.escape(f' ({bytes_txt})' if bytes_txt else '')} "
+                    f"(Generated {html.escape(generated_str)})</p>"
+                )
+            else:
+                transfer_block = (
+                    f"<p><b>SD Upload:</b> Uploading <b>{html.escape(xfer_fname)}</b> to CNC SD — "
+                    f"{sd_xfer.pct:.0f}% ({sd_xfer.done_blocks}/{sd_xfer.total_blocks} blocks"
+                    f"{html.escape(bytes_part)})</p>"
+                )
+        else:
+            transfer_block = (
+                f"<p><b>SD Download:</b> Downloading <b>{html.escape(xfer_fname)}</b> from CNC SD — "
+                f"{sd_xfer.pct:.0f}% ({sd_xfer.done_blocks}/{sd_xfer.total_blocks} blocks"
+                f"{html.escape(bytes_part)})</p>"
+            )
+
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<title>Makera Z1 Snapshot</title></head><body>"
         "<h1>Makera Z1 Job Monitor</h1>"
         f"{notice_block}"
+        f"{transfer_block}"
         f"{hero}<hr>"
         f"<p><b>Mode:</b> {html.escape(conn.mode.upper())} | "
         f"<b>State:</b> {html.escape(mach.state)} | "
@@ -1097,18 +1187,37 @@ def create_crosspoint_router(
                 )
 
             st = svc.get_status_model(base_url=lan_base)
-            target_fname = _sanitize_no_m6(
-                st.machine.sd_filename
-                or (st.job.filename if st.job.loaded else "")
-                or "the active .nc file"
-            )
-            notice_html = (
-                "<h2>Force Reload .NC from CNC</h2>"
-                "<p>Opening <b>Details</b> does not start a transfer. To force Z1 Monitor to "
-                f"re-download <b>{html.escape(target_fname)}</b> from the Makera Z1 SD card, "
-                "return to the catalog menu, highlight <b>[ACTION] Force Reload .NC</b>, "
-                "and press <b>Fetch</b>.</p>"
-            )
+            if st.sd_transfer.active and str(st.sd_transfer.direction or "").strip().lower() == "upload":
+                up_fname = _resolve_transfer_display_name(st.sd_transfer, fallback="CNC file")
+                up_stage = str(st.sd_transfer.stage or "").strip().lower()
+                up_bytes = _format_crosspoint_transfer_bytes(
+                    st.sd_transfer.bytes_downloaded, st.sd_transfer.bytes_total
+                )
+                up_bytes_suffix = f" ({up_bytes})" if up_bytes else ""
+                if up_stage == "checking_md5":
+                    up_detail = f"Checking MD5 on CNC SD for <b>{html.escape(up_fname)}</b>{html.escape(up_bytes_suffix)}."
+                elif up_stage == "starting":
+                    up_detail = f"Starting uploaded job <b>{html.escape(up_fname)}</b> on Makera Z1{html.escape(up_bytes_suffix)}."
+                else:
+                    up_detail = (
+                        f"Uploading <b>{html.escape(up_fname)}</b> to Makera Z1 SD card: "
+                        f"<b>{st.sd_transfer.pct:.0f}%</b> ({st.sd_transfer.done_blocks}/{st.sd_transfer.total_blocks} blocks"
+                        f"{html.escape(f', {up_bytes}' if up_bytes else '')})."
+                    )
+                notice_html = f"<h2>CNC SD Upload In Progress</h2><p>{up_detail}</p>"
+            else:
+                target_fname = _sanitize_no_m6(
+                    st.machine.sd_filename
+                    or (st.job.filename if st.job.loaded else "")
+                    or "the active .nc file"
+                )
+                notice_html = (
+                    "<h2>Force Reload .NC from CNC</h2>"
+                    "<p>Opening <b>Details</b> does not start a transfer. To force Z1 Monitor to "
+                    f"re-download <b>{html.escape(target_fname)}</b> from the Makera Z1 SD card, "
+                    "return to the catalog menu, highlight <b>[ACTION] Force Reload .NC</b>, "
+                    "and press <b>Fetch</b>.</p>"
+                )
             return HTMLResponse(
                 content=_build_crosspoint_detail_html(st, notice_html=notice_html),
                 status_code=200,

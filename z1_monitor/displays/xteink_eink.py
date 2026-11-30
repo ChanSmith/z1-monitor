@@ -31,6 +31,7 @@ from ..core.models import (
     MachineTelemetry,
     MonitorStatus,
     NextToolChange,
+    SdTransferProgress,
     SegmentProgress,
     SleepRenderContext,
     ToolStageProgress,
@@ -975,6 +976,8 @@ def _resolve_active_tool_name(
     explicit = (job.active_tool_name or "").strip()
     if explicit:
         return explicit
+    if machine.active_tool == 0:
+        return "Wireless Probe"
     for t_entry in tools:
         if t_entry.status in ("active", "waiting_tool") and t_entry.tool_name:
             return t_entry.tool_name
@@ -1186,6 +1189,224 @@ def _draw_segmented_timeline_bar(
             _draw_rect(canvas, x0 + 2, y0 + 2, x0 + 2 + fill_w, y1 - 2, color=0)
 
 
+_EINK_M6_RE = re.compile(r"\bM6\b", re.IGNORECASE)
+
+
+def _format_eink_bytes_pair(done_bytes: int, total_bytes: int) -> str:
+    done = max(0, int(done_bytes or 0))
+    total = max(0, int(total_bytes or 0))
+    if total >= 1024 * 1024:
+        return f"{done / (1024.0 * 1024.0):.1f}/{total / (1024.0 * 1024.0):.1f}MB"
+    if total >= 1024:
+        return f"{done / 1024.0:.0f}/{total / 1024.0:.0f}KB"
+    if total > 0:
+        return f"{done}/{total}B"
+    if done >= 1024 * 1024:
+        return f"{done / (1024.0 * 1024.0):.1f}MB"
+    if done >= 1024:
+        return f"{done / 1024.0:.0f}KB"
+    if done > 0:
+        return f"{done}B"
+    return ""
+
+
+def _format_eink_transfer_copy(sd_xfer: SdTransferProgress) -> Tuple[str, str, float, bool]:
+    """
+    Build concise, high-contrast 1-bit labels for an active SD upload or download:
+    returns `(left_label, right_label, pct, is_indeterminate)`.
+    """
+    is_upload = str(sd_xfer.direction or "").strip().lower() == "upload"
+    stage = str(sd_xfer.stage or "").strip().lower()
+    raw_name = str(sd_xfer.filename or sd_xfer.sd_path or "").replace("\\", "/").split("/")[-1].strip()
+    clean_name = _EINK_M6_RE.sub("Tool Change", raw_name)
+
+    done_blocks = max(0, int(sd_xfer.done_blocks or 0))
+    total_blocks = max(0, int(sd_xfer.total_blocks or 0))
+    bytes_done = max(0, int(sd_xfer.bytes_downloaded or 0))
+    bytes_total = max(0, int(sd_xfer.bytes_total or 0))
+
+    pct = max(0.0, min(100.0, float(sd_xfer.pct or 0.0)))
+    if pct <= 0.0:
+        if total_blocks > 0:
+            pct = max(0.0, min(100.0, (done_blocks / total_blocks) * 100.0))
+        elif bytes_total > 0:
+            pct = max(0.0, min(100.0, (bytes_done / bytes_total) * 100.0))
+
+    bytes_str = _format_eink_bytes_pair(bytes_done, bytes_total)
+    blocks_str = f"{done_blocks}/{total_blocks}" if total_blocks > 0 else ""
+    detail_str = bytes_str or blocks_str
+    pct_int = int(round(pct))
+    is_indeterminate = False
+
+    if is_upload:
+        if stage == "checking_md5":
+            prefix = "CHECKING MD5"
+            right_lbl = f"({detail_str})" if detail_str else "MD5 CHECK"
+            is_indeterminate = pct <= 0.0
+        elif stage == "starting":
+            prefix = "STARTING JOB"
+            right_lbl = f"{pct_int}%" if pct > 0.0 else "STARTING"
+            is_indeterminate = pct <= 0.0
+        else:
+            prefix = "UPLOADING TO Z1"
+            right_lbl = f"{pct_int}% ({detail_str})" if detail_str else f"{pct_int}%"
+            is_indeterminate = total_blocks <= 0 and bytes_total <= 0 and pct <= 0.0
+    else:
+        prefix = "DOWNLOADING FROM Z1"
+        right_lbl = f"{pct_int}% ({detail_str})" if detail_str else f"{pct_int}%"
+        is_indeterminate = total_blocks <= 0 and bytes_total <= 0 and pct <= 0.0
+
+    left_lbl = f"{prefix}: {clean_name}" if clean_name else prefix
+    return left_lbl, right_lbl, pct, is_indeterminate
+
+
+def _draw_sd_transfer_banner(
+    canvas: np.ndarray,
+    sd_xfer: SdTransferProgress,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> None:
+    """
+    Render a high-contrast 1-bit bidirectional SD transfer progress banner + progress bar
+    inside `[x0..x1), [y0..y1)` (designed for heights >= 44 px on 800px-wide views).
+    """
+    left_lbl, right_lbl, pct, is_indeterminate = _format_eink_transfer_copy(sd_xfer)
+    box_h = max(44, int(y1 - y0))
+    hdr_h = min(24, max(20, box_h // 2))
+
+    # Crisp white card + 2px black frame + inverted black top header strip
+    _draw_rect(canvas, x0, y0, x1, y1, color=1)
+    _draw_rect(canvas, x0, y0, x1, y1, color=0, thickness=2)
+    _draw_rect(canvas, x0, y0, x1, y0 + hdr_h, color=0)
+
+    # Fit header text: prefer scale=2 (14px tall), fall back to medium_7x10 (10px tall) if tight
+    inner_w = max(80, (x1 - x0) - 20)
+    right_w_s2 = _measure_text(right_lbl, scale=2, bold=True)
+    use_med = right_w_s2 > int(inner_w * 0.48) or hdr_h < 22
+    if use_med:
+        rw = _measure_text(right_lbl, medium_7x10=True, bold=True)
+        ty = y0 + max(4, (hdr_h - 10) // 2)
+        _draw_text(
+            canvas,
+            x1 - 10,
+            ty,
+            _truncate_to_px(right_lbl, int(inner_w * 0.55), medium_7x10=True, bold=True),
+            scale=1,
+            color=1,
+            bold=True,
+            align="right",
+            medium_7x10=True,
+        )
+        left_max = max(40, inner_w - min(rw, int(inner_w * 0.55)) - 14)
+        _draw_text(
+            canvas,
+            x0 + 10,
+            ty,
+            _truncate_to_px(left_lbl, left_max, medium_7x10=True, bold=True),
+            scale=1,
+            color=1,
+            bold=True,
+            medium_7x10=True,
+        )
+    else:
+        ty = y0 + max(3, (hdr_h - 14) // 2)
+        _draw_text(canvas, x1 - 10, ty, right_lbl, scale=2, color=1, bold=True, align="right")
+        left_max = max(60, inner_w - right_w_s2 - 14)
+        _draw_text(
+            canvas,
+            x0 + 10,
+            ty,
+            _truncate_to_px(left_lbl, left_max, scale=2, bold=True),
+            scale=2,
+            color=1,
+            bold=True,
+        )
+
+    # High-contrast progress bar in lower half of the banner
+    bar_x0 = x0 + 8
+    bar_x1 = x1 - 8
+    bar_y0 = y0 + hdr_h + 4
+    bar_y1 = y1 - 5
+    if bar_y1 - bar_y0 >= 8 and bar_x1 - bar_x0 >= 24:
+        _draw_rect(canvas, bar_x0, bar_y0, bar_x1, bar_y1, color=0, thickness=2)
+        inner_bar_w = max(0, (bar_x1 - bar_x0) - 4)
+        if is_indeterminate:
+            _draw_hatched_rect(canvas, bar_x0 + 2, bar_y0 + 2, bar_x1 - 2, bar_y1 - 2, period=4)
+        else:
+            fill_w = int(round((inner_bar_w * max(0.0, min(100.0, pct))) / 100.0))
+            if fill_w > 0:
+                _draw_rect(canvas, bar_x0 + 2, bar_y0 + 2, bar_x0 + 2 + fill_w, bar_y1 - 2, color=0)
+
+
+def _draw_sd_transfer_card_portrait(
+    canvas: np.ndarray,
+    sd_xfer: SdTransferProgress,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> None:
+    """Render a portrait (`444 x 108`) high-contrast 1-bit SD transfer progress card."""
+    left_lbl, right_lbl, pct, is_indeterminate = _format_eink_transfer_copy(sd_xfer)
+    is_upload = str(sd_xfer.direction or "").strip().lower() == "upload"
+    stage = str(sd_xfer.stage or "").strip().lower()
+    if is_upload:
+        hdr_title = (
+            "CHECKING MD5 ON Z1"
+            if stage == "checking_md5"
+            else ("STARTING JOB ON Z1" if stage == "starting" else "UPLOADING TO Z1 SD")
+        )
+    else:
+        hdr_title = "DOWNLOADING FROM Z1"
+
+    _draw_rect(canvas, x0, y0, x1, y1, color=1)
+    _draw_rect(canvas, x0, y0, x1, y1, color=0, thickness=2)
+    _draw_rect(canvas, x0, y0, x1, y0 + 30, color=0)
+
+    inner_w = max(80, (x1 - x0) - 24)
+    pct_str = "MD5" if (is_upload and stage == "checking_md5" and pct <= 0) else (
+        "START" if (is_upload and stage == "starting" and pct <= 0) else f"{int(round(pct))}%"
+    )
+    pct_w = _measure_text(pct_str, scale=2, bold=True)
+    _draw_text(canvas, x1 - 12, y0 + 8, pct_str, scale=2, color=1, bold=True, align="right")
+    _draw_text(
+        canvas,
+        x0 + 12,
+        y0 + 8,
+        _truncate_to_px(hdr_title, max(60, inner_w - pct_w - 10), scale=2, bold=True),
+        scale=2,
+        color=1,
+        bold=True,
+    )
+
+    raw_name = str(sd_xfer.filename or sd_xfer.sd_path or "CNC file").replace("\\", "/").split("/")[-1].strip()
+    clean_name = _EINK_M6_RE.sub("Tool Change", raw_name) or "CNC file"
+    bytes_str = _format_eink_bytes_pair(sd_xfer.bytes_downloaded, sd_xfer.bytes_total)
+    sub_line = f"{clean_name}  ({bytes_str})" if bytes_str else clean_name
+    _draw_text(
+        canvas,
+        x0 + 14,
+        y0 + 40,
+        _truncate_to_px(sub_line, inner_w, medium_7x10=True, bold=True),
+        scale=1,
+        color=0,
+        bold=True,
+        medium_7x10=True,
+    )
+
+    bar_x0, bar_y0, bar_x1, bar_y1 = x0 + 14, y0 + 62, x1 - 14, y1 - 14
+    _draw_rect(canvas, bar_x0, bar_y0, bar_x1, bar_y1, color=0, thickness=2)
+    inner_bar_w = max(0, (bar_x1 - bar_x0) - 4)
+    if is_indeterminate:
+        _draw_hatched_rect(canvas, bar_x0 + 2, bar_y0 + 2, bar_x1 - 2, bar_y1 - 2, period=4)
+    else:
+        fill_w = int(round((inner_bar_w * max(0.0, min(100.0, pct))) / 100.0))
+        if fill_w > 0:
+            _draw_rect(canvas, bar_x0 + 2, bar_y0 + 2, bar_x0 + 2 + fill_w, bar_y1 - 2, color=0)
+
+
 # ----------------------------------------------------------------------------
 # View 0: OVERVIEW (`y = [44..436)`)
 #   - `[52..182)`: Calm Tool Change Countdown / Final Tool Hero
@@ -1204,6 +1425,7 @@ def _render_view_overview(
     waiting_tool: bool,
     sel_op: int,
     dt_now: datetime,
+    sd_transfer: Optional[SdTransferProgress] = None,
 ) -> None:
     panel_x0, panel_y0, panel_x1, panel_y1 = 18, 52, 782, 182
     has_upcoming = ntc.has_upcoming
@@ -1346,42 +1568,45 @@ def _render_view_overview(
             bold=False,
         )
 
-    # Wide Metric Cards (`y = [188..236)` — NO XYZ coordinates, NO TOOL card)
-    elap_s = format_duration_clock(machine.elapsed_sec)
-    rem_s = format_duration_clock(rem_job_sec)
-    pct_int = f"{int(round(overall_pct))}%"
+    # Wide Metric Cards (`y = [188..236)` — or active SD Upload / Download Progress Banner)
+    if sd_transfer is not None and sd_transfer.active:
+        _draw_sd_transfer_banner(canvas, sd_transfer, x0=18, y0=188, x1=782, y1=236)
+    else:
+        elap_s = format_duration_clock(machine.elapsed_sec)
+        rem_s = format_duration_clock(rem_job_sec)
+        pct_int = f"{int(round(overall_pct))}%"
 
-    wide_cards = [
-        (18, 276, "ELAPSED", elap_s, ""),
-        (290, 548, "REMAINING", rem_s, f"FIN {done_wall_str}" if rem_job_sec is not None else ""),
-        (562, 782, "PROGRESS", pct_int, f"AS OF {now_wall_str}"),
-    ]
-    for cx0, cx1, ctitle, cval, cmeta in wide_cards:
-        card_w = cx1 - cx0
-        _draw_rect(canvas, cx0, 188, cx1, 236, color=0, thickness=2)
-        title_w = _measure_text(ctitle, scale=1, bold=True)
-        _draw_text(canvas, cx0 + 12, 194, ctitle, scale=1, color=0, bold=True)
-        if cmeta:
-            meta_max = max(24, card_w - 22 - title_w - 8)
+        wide_cards = [
+            (18, 276, "ELAPSED", elap_s, ""),
+            (290, 548, "REMAINING", rem_s, f"FIN {done_wall_str}" if rem_job_sec is not None else ""),
+            (562, 782, "PROGRESS", pct_int, f"AS OF {now_wall_str}"),
+        ]
+        for cx0, cx1, ctitle, cval, cmeta in wide_cards:
+            card_w = cx1 - cx0
+            _draw_rect(canvas, cx0, 188, cx1, 236, color=0, thickness=2)
+            title_w = _measure_text(ctitle, scale=1, bold=True)
+            _draw_text(canvas, cx0 + 12, 194, ctitle, scale=1, color=0, bold=True)
+            if cmeta:
+                meta_max = max(24, card_w - 22 - title_w - 8)
+                _draw_text(
+                    canvas,
+                    cx1 - 10,
+                    194,
+                    _truncate_to_px(cmeta, meta_max, scale=1),
+                    scale=1,
+                    color=0,
+                    bold=False,
+                    align="right",
+                )
             _draw_text(
                 canvas,
-                cx1 - 10,
-                194,
-                _truncate_to_px(cmeta, meta_max, scale=1),
-                scale=1,
+                cx0 + 12,
+                207,
+                _truncate_to_px(cval, card_w - 24, scale=3, bold=True),
+                scale=3,
                 color=0,
-                bold=False,
-                align="right",
+                bold=True,
             )
-        _draw_text(
-            canvas,
-            cx0 + 12,
-            207,
-            _truncate_to_px(cval, card_w - 24, scale=3, bold=True),
-            scale=3,
-            color=0,
-            bold=True,
-        )
 
     # Proportional Segmented Timeline Bar (`y = [242..294)`)
     _draw_segmented_timeline_bar(
@@ -1489,6 +1714,7 @@ def _render_view_clock(
     state_up: str,
     waiting_tool: bool,
     dt_now: datetime,
+    sd_transfer: Optional[SdTransferProgress] = None,
 ) -> None:
     has_upcoming = ntc.has_upcoming
     next_t_num = ntc.next_tool_number
@@ -1580,6 +1806,26 @@ def _render_view_clock(
         _draw_wrapped_fit(canvas, 48, by0 + 22, t_lbl, max_px=700, max_lines=2, preferred_scale=3, color=1, bold=True)
         sub = f"UPCOMING PASS: {next_op_name}   ({rem_swaps} swap{'s' if rem_swaps != 1 else ''} left)"
         _draw_text(canvas, 48, by0 + 104, _truncate_to_px(sub, 704, scale=2), scale=2, color=1)
+    elif sd_transfer is not None and sd_transfer.active:
+        tool_by1 = 368
+        _draw_rect(canvas, bx0, by0, bx1, tool_by1, color=0, thickness=2)
+        if has_upcoming:
+            t_hdr = _truncate_to_px(
+                f"NEXT TOOL: T{next_t_num}  ({rem_swaps} SWAP{'S' if rem_swaps != 1 else ''} LEFT)",
+                708,
+                scale=2,
+                bold=True,
+            )
+            _draw_text(canvas, 44, by0 + 12, t_hdr, scale=2, color=0, bold=True)
+            _draw_wrapped_fit(
+                canvas, 44, by0 + 36, next_t_name, max_px=708, max_lines=2, preferred_scale=2, color=0, bold=True
+            )
+        else:
+            _draw_text(canvas, 44, by0 + 12, "ACTIVE TOOL", scale=2, color=0, bold=True)
+            _draw_wrapped_fit(
+                canvas, 44, by0 + 36, active_tool_full, max_px=708, max_lines=2, preferred_scale=2, color=0, bold=True
+            )
+        _draw_sd_transfer_banner(canvas, sd_transfer, x0=bx0, y0=376, x1=bx1, y1=by1)
     elif has_upcoming:
         _draw_rect(canvas, bx0, by0, bx1, by1, color=0, thickness=2)
         t_hdr = _truncate_to_px(
@@ -2473,7 +2719,18 @@ def render_eink_canvas(
     )
 
     if norm_view == "clock":
-        _render_view_clock(canvas, machine, job, ntc, segments, tools, state_up, waiting_tool, dt_now)
+        _render_view_clock(
+            canvas,
+            machine,
+            job,
+            ntc,
+            segments,
+            tools,
+            state_up,
+            waiting_tool,
+            dt_now,
+            sd_transfer=st.sd_transfer,
+        )
     elif norm_view == "tools":
         _render_view_tools(canvas, job, ntc, tools, dt_now)
     elif norm_view == "ops":
@@ -2504,7 +2761,17 @@ def render_eink_canvas(
         )
     else:
         _render_view_overview(
-            canvas, machine, job, ntc, segments, tools, state_up, waiting_tool, int(sel_op), dt_now
+            canvas,
+            machine,
+            job,
+            ntc,
+            segments,
+            tools,
+            state_up,
+            waiting_tool,
+            int(sel_op),
+            dt_now,
+            sd_transfer=st.sd_transfer,
         )
 
     _draw_bottom_touch_tab_bar(canvas, active_tab=tab_idx)
@@ -2759,7 +3026,11 @@ def _extract_sleep_context(
     next_t_num = ntc.next_tool_number
     if next_t_num is None and waiting_tool:
         next_t_num = machine.target_tool
-    next_t_name = ntc.next_tool_name or (f"Tool T{next_t_num}" if next_t_num is not None else "Manual Tool")
+    next_t_name = ntc.next_tool_name or (
+        "Wireless Probe"
+        if next_t_num == 0
+        else (f"Tool T{next_t_num}" if next_t_num is not None else "Manual Tool")
+    )
     next_op_name = _clean_op_display(ntc.next_op_name, fallback="Next Pass")
     rem_swaps = max(0, ntc.remaining_tool_changes)
 
@@ -2809,7 +3080,10 @@ def _extract_sleep_context(
     )
 
 
-def _render_sleep_landscape_800x480(ctx: SleepRenderContext) -> np.ndarray:
+def _render_sleep_landscape_800x480(
+    ctx: SleepRenderContext,
+    sd_transfer: Optional[SdTransferProgress] = None,
+) -> np.ndarray:
     """Render an upright `800 x 480` (`shape=(480, 800)`) static sleep snapshot with NO bottom tab bar."""
     canvas = np.ones((EINK_HEIGHT, EINK_WIDTH), dtype=np.uint8)
 
@@ -3064,17 +3338,20 @@ def _render_sleep_landscape_800x480(ctx: SleepRenderContext) -> np.ndarray:
             align="center",
         )
 
-    # 3. Proportional Segmented Timeline Bar [304..364)
-    _draw_segmented_timeline_bar(
-        canvas,
-        ctx.segments,
-        ctx.overall_pct,
-        x0=20,
-        y0=322,
-        bar_w=760,
-        bar_h=34,
-        draw_tc_flags=True,
-    )
+    # 3. Proportional Segmented Timeline Bar [304..364) (or Active SD Upload / Download Progress Banner)
+    if sd_transfer is not None and sd_transfer.active:
+        _draw_sd_transfer_banner(canvas, sd_transfer, x0=20, y0=306, x1=780, y1=360)
+    else:
+        _draw_segmented_timeline_bar(
+            canvas,
+            ctx.segments,
+            ctx.overall_pct,
+            x0=20,
+            y0=322,
+            bar_w=760,
+            bar_h=34,
+            draw_tc_flags=True,
+        )
 
     # 4. Bottom Completion & Progress Cards [376..462) (NO bottom touch tab bar!)
     lx0, ly0, lx1, ly1 = 20, 376, 524, 462
@@ -3145,7 +3422,10 @@ def _render_sleep_landscape_800x480(ctx: SleepRenderContext) -> np.ndarray:
     return canvas
 
 
-def _render_sleep_portrait_480x800(ctx: SleepRenderContext) -> np.ndarray:
+def _render_sleep_portrait_480x800(
+    ctx: SleepRenderContext,
+    sd_transfer: Optional[SdTransferProgress] = None,
+) -> np.ndarray:
     """Render a native upright `480 x 800` (`shape=(800, 480)`) portrait sleep snapshot."""
     pw, ph = EINK_HEIGHT, EINK_WIDTH  # 480 x 800
     canvas = np.ones((ph, pw), dtype=np.uint8)
@@ -3378,20 +3658,23 @@ def _render_sleep_portrait_480x800(ctx: SleepRenderContext) -> np.ndarray:
             align="center",
         )
 
-    # 3. Timeline Card [428..536)
-    _draw_rect(canvas, 18, 428, pw - 18, 536, color=0, thickness=2)
-    _draw_text(canvas, 34, 444, "JOB TIMELINE", scale=2, color=0, bold=True)
-    _draw_text(canvas, pw - 34, 444, f"{ctx.pct_int}% DONE", scale=2, color=0, bold=True, align="right")
-    _draw_segmented_timeline_bar(
-        canvas,
-        ctx.segments,
-        ctx.overall_pct,
-        x0=34,
-        y0=484,
-        bar_w=pw - 68,
-        bar_h=34,
-        draw_tc_flags=True,
-    )
+    # 3. Timeline Card [428..536) (or Active SD Upload / Download Progress Card)
+    if sd_transfer is not None and sd_transfer.active:
+        _draw_sd_transfer_card_portrait(canvas, sd_transfer, x0=18, y0=428, x1=pw - 18, y1=536)
+    else:
+        _draw_rect(canvas, 18, 428, pw - 18, 536, color=0, thickness=2)
+        _draw_text(canvas, 34, 444, "JOB TIMELINE", scale=2, color=0, bold=True)
+        _draw_text(canvas, pw - 34, 444, f"{ctx.pct_int}% DONE", scale=2, color=0, bold=True, align="right")
+        _draw_segmented_timeline_bar(
+            canvas,
+            ctx.segments,
+            ctx.overall_pct,
+            x0=34,
+            y0=484,
+            bar_w=pw - 68,
+            bar_h=34,
+            draw_tc_flags=True,
+        )
 
     # 4. Secondary Completion Card [552..680)
     _draw_rect(canvas, 18, 552, pw - 18, 680, color=0, thickness=2)
@@ -3447,12 +3730,14 @@ def render_sleep_screen_1bit(
       - `orient="preview_landscape"`: upright unrotated `800x480` -> `(480, 800)` for browser preview
     """
     norm_orient = normalize_sleep_orient(orient, default="landscape")
-    ctx = _extract_sleep_context(status, clock_fmt=clock_fmt, now_epoch=now_epoch, bat=bat)
+    st_model = MonitorStatus.ensure(status)
+    sd_xfer = st_model.sd_transfer
+    ctx = _extract_sleep_context(st_model, clock_fmt=clock_fmt, now_epoch=now_epoch, bat=bat)
 
     if norm_orient == "portrait":
-        return np.ascontiguousarray(_render_sleep_portrait_480x800(ctx))
+        return np.ascontiguousarray(_render_sleep_portrait_480x800(ctx, sd_transfer=sd_xfer))
 
-    land = _render_sleep_landscape_800x480(ctx)
+    land = _render_sleep_landscape_800x480(ctx, sd_transfer=sd_xfer)
     if norm_orient == "preview_landscape":
         return np.ascontiguousarray(land)
     if norm_orient == "landscape_ccw":

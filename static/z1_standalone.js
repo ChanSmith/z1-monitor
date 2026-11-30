@@ -464,9 +464,9 @@
       if (low.includes("file not found") || low.includes("error") || low.includes("could not open")) {
         return null;
       }
-      const first = low.split(/\s+/)[0];
-      if (/^[0-9a-f]{32}$/.test(first) && first !== "00000000000000000000000000000000") {
-        return first;
+      const m = low.match(/^([0-9a-f]{32})(?:$|[\s/\\])/);
+      if (m && m[1] !== "00000000000000000000000000000000") {
+        return m[1];
       }
     }
     return null;
@@ -838,7 +838,19 @@
       });
     }
 
-    if (firstUpcoming) {
+    if (stLow === "tool" && targetTool === 0) {
+      nextTc = {
+        has_upcoming: true,
+        waiting_now: true,
+        eta_sec: 0,
+        base_eta_sec: 0,
+        at_line: effLine > 0 ? effLine : null,
+        next_tool_number: 0,
+        next_tool_name: tl.toolNames.get(0) || "Wireless Probe",
+        next_op_name: "Auto Z-Probe",
+        remaining_tool_changes: 1 + upcomingSwaps,
+      };
+    } else if (firstUpcoming) {
       const baseEta = Math.max(0, firstUpcoming.start_cum_sec - tDoneBase);
       nextTc = {
         has_upcoming: true,
@@ -885,7 +897,10 @@
       scaled_remaining_sec: Number((remBase * scale).toFixed(2)),
       current_segment_index: activeSegIdx,
       current_op_name: curSeg ? curSeg.name : "",
-      active_tool_name: (activeTool > 0 && tl.toolNames.get(activeTool)) || curSeg?.tool_name || "",
+      active_tool_name:
+        activeTool === 0
+          ? tl.toolNames.get(0) || "Wireless Probe"
+          : (activeTool > 0 && tl.toolNames.get(activeTool)) || curSeg?.tool_name || "",
       segments: segsOut,
       tools: toolsOut,
       next_tool_change: nextTc,
@@ -1320,31 +1335,58 @@
     async getSdFileMd5(sdPath) {
       const { sdPath: norm } = normalizeSdGcodePath(sdPath);
       return this._withRpc(async () => {
-        await this._writeBytes(buildCtrlMultiFrame(`md5sum ${encodeSdPathForConsole(norm)} -e`));
-        const deadline = performance.now() + 8000;
-        let loadText = "";
-        let normText = "";
-        while (performance.now() < deadline) {
-          const frm = await this._nextRpcFrame(300);
-          if (!frm) {
-            if (normText && !loadText) break;
-            continue;
+        let probeStarted = false;
+        let probeClosed = false;
+        const closeProbe = async () => {
+          if (probeClosed || !probeStarted) return;
+          probeClosed = true;
+          try {
+            await this._writeBytes(buildFrame(PTYPE_FILE_CAN, new Uint8Array(0)));
+          } catch (_) {}
+          const ackDeadline = performance.now() + 300;
+          while (performance.now() < ackDeadline) {
+            const ack = await this._nextRpcFrame(80);
+            if (!ack || ack.ptype === PTYPE_FILE_CAN || ack.ptype === PTYPE_FILE_END || ack.ptype === 0xff) break;
           }
-          if (frm.ptype === 0xff) throw new Error("USB closed during MD5 check");
-          if (frm.ptype === PTYPE_LOAD_INFO) loadText += textDecoder.decode(frm.payload);
-          else if (frm.ptype === PTYPE_LOAD_FINISH) {
-            loadText += textDecoder.decode(frm.payload);
-            break;
-          } else if (frm.ptype === PTYPE_LOAD_ERROR || frm.ptype === PTYPE_FILE_CAN) {
-            return null;
-          } else if (frm.ptype === PTYPE_NORMAL_INFO) {
-            const t = textDecoder.decode(frm.payload);
-            normText += t;
-            if (/file not found|could not open/i.test(normText)) return null;
-            if (parseMd5sumOutput(normText) || /\bok\b/i.test(normText)) break;
+        };
+        try {
+          await this._writeBytes(buildFrame(PTYPE_FILE_START, `download ${encodeSdPathForConsole(norm)}\n`));
+          probeStarted = true;
+          const deadline = performance.now() + 8000;
+          let normText = "";
+          while (performance.now() < deadline) {
+            const frm = await this._nextRpcFrame(250);
+            if (!frm) continue;
+            if (frm.ptype === 0xff) {
+              probeClosed = true;
+              throw new Error("USB closed during MD5 check");
+            }
+            if (frm.ptype === PTYPE_FILE_MD5) {
+              const digest = parseMd5sumOutput(textDecoder.decode(frm.payload));
+              await closeProbe();
+              return digest;
+            }
+            if (frm.ptype === PTYPE_LOAD_ERROR || frm.ptype === PTYPE_FILE_CAN) {
+              probeClosed = true;
+              return null;
+            }
+            if (frm.ptype === PTYPE_NORMAL_INFO) {
+              normText += textDecoder.decode(frm.payload);
+              if (/file not found|could not open|failed to open/i.test(normText)) {
+                probeClosed = true;
+                return null;
+              }
+            }
+          }
+          await closeProbe();
+          return null;
+        } finally {
+          if (probeStarted && !probeClosed) {
+            try {
+              await this._writeBytes(buildFrame(PTYPE_FILE_CAN, new Uint8Array(0)));
+            } catch (_) {}
           }
         }
-        return parseMd5sumOutput(loadText + "\n" + normText);
       });
     }
 

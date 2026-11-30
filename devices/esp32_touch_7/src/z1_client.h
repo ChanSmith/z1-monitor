@@ -62,6 +62,14 @@ struct MonitorState {
   float wz = 0.0f;
   float stockD = 40.0f;
 
+  bool xferActive = false;
+  String xferDir;         // "ul" | "dl"
+  int xferPct = 0;        // 0..100
+  String xferFile;
+  String xferStage;       // "uploading" | "downloading" | "checking_md5" | "starting"
+  uint32_t xferDoneBytes = 0;
+  uint32_t xferTotalBytes = 0;
+
   std::vector<ToolItem> tools;
   std::vector<OpItem> ops;
 };
