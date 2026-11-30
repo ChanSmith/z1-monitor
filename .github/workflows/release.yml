@@ -14,8 +14,7 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
+  actions: write
 
 jobs:
   test:
@@ -251,11 +250,8 @@ jobs:
               --generate-notes
           fi
 
-  deploy-pages:
-    name: Deploy Updated Static Web App to GitHub Pages
-    needs: [publish-release]
-    uses: ./.github/workflows/pages.yml
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
+      - name: Trigger GitHub Pages redeploy on main with new firmware assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run pages.yml --repo "$GH_REPO" --ref main
