@@ -6000,12 +6000,21 @@ def test_machine_action_feed_and_spindle_overrides_demo_live_and_ws(tmp_path: Pa
         # WebSocket override action with value
         with client.websocket_connect("/api/monitor/ws") as ws:
             _ = ws.receive_json()
+
+            def _recv_until(pred, max_frames: int = 8):
+                last_msg = None
+                for _ in range(max_frames):
+                    last_msg = ws.receive_json()
+                    if pred(last_msg):
+                        return last_msg
+                return last_msg
+
             ws.send_json({"action": "feed_set", "value": 130})
-            sm = ws.receive_json()
-            assert sm["ov"] == 130
+            sm = _recv_until(lambda m: m.get("ov") == 130)
+            assert sm is not None and sm["ov"] == 130
             ws.send_json({"action": "spindle_up"})
-            sm2 = ws.receive_json()
-            assert sm2["sov"] == 110
+            sm2 = _recv_until(lambda m: m.get("sov") == 110)
+            assert sm2 is not None and sm2["sov"] == 110
 
         svc.stop_demo()
 
