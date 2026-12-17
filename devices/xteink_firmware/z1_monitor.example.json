@@ -4,9 +4,12 @@
   "ssid": "",
   "password": "",
   "poll_sec": 30,
+  "poll_dynamic": false,
+  "poll_dyn_div": 2,
+  "screen_refresh_sec": 60,
   "allow_machine_actions": false,
   "frontlight_pct": 0,
   "frontlight_warmth": 50,
-  "idle_sleep_min": 15,
+  "idle_sleep_min": 120,
   "full_refresh_every": 20
 }

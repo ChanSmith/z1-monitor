@@ -1173,3 +1173,264 @@ def parse_nc_timeline(content: str | bytes, filename: str = "job.nc") -> JobTime
         byte_cum_sampled=byte_cum_sampled,
         byte_sample_stride=BYTE_OFFSET_STRIDE,
     )
+
+
+@dataclass(frozen=True)
+class GcodePreflightBounds:
+    """3D work-coordinate and G53 machine-coordinate motion bounds + G90/G54 modal summary."""
+
+    xmin: Optional[float] = None
+    xmax: Optional[float] = None
+    ymin: Optional[float] = None
+    ymax: Optional[float] = None
+    zmin: Optional[float] = None
+    zmax: Optional[float] = None
+    g53_xmin: Optional[float] = None
+    g53_xmax: Optional[float] = None
+    g53_ymin: Optional[float] = None
+    g53_ymax: Optional[float] = None
+    g53_zmin: Optional[float] = None
+    g53_zmax: Optional[float] = None
+    has_g90: bool = False
+    has_g91: bool = False
+    ends_in_g91: bool = False
+    wcs_codes: Tuple[str, ...] = ()
+
+    def work_bbox_dict(self) -> Dict[str, Optional[float]]:
+        return {
+            "xmin": self.xmin,
+            "xmax": self.xmax,
+            "ymin": self.ymin,
+            "ymax": self.ymax,
+            "zmin": self.zmin,
+            "zmax": self.zmax,
+        }
+
+
+def _update_arc_cardinal_extrema(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    cx: float,
+    cy: float,
+    cw: bool,
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+) -> Tuple[float, float, float, float]:
+    """Expand XY bounds with any cardinal extrema (0, 90, 180, 270 deg) swept by a G2/G3 arc."""
+    r = math.hypot(sx - cx, sy - cy)
+    if r <= 1e-6:
+        return xmin, xmax, ymin, ymax
+    full_circle = math.hypot(ex - sx, ey - sy) <= 1e-6
+    if full_circle:
+        return (
+            min(xmin, cx - r),
+            max(xmax, cx + r),
+            min(ymin, cy - r),
+            max(ymax, cy + r),
+        )
+    two_pi = 2.0 * math.pi
+    a0 = math.atan2(sy - cy, sx - cx)
+    a1 = math.atan2(ey - cy, ex - cx)
+    sweep = ((a0 - a1) % two_pi) if cw else ((a1 - a0) % two_pi)
+    for theta, px, py in (
+        (0.0, cx + r, cy),
+        (0.5 * math.pi, cx, cy + r),
+        (math.pi, cx - r, cy),
+        (-0.5 * math.pi, cx, cy - r),
+    ):
+        delta = ((a0 - theta) % two_pi) if cw else ((theta - a0) % two_pi)
+        if delta <= sweep + 1e-9:
+            xmin = min(xmin, px)
+            xmax = max(xmax, px)
+            ymin = min(ymin, py)
+            ymax = max(ymax, py)
+    return xmin, xmax, ymin, ymax
+
+
+def compute_gcode_preflight_bounds(
+    content: bytes | str,
+    *,
+    initial_wpos: Optional[Tuple[float, float, float]] = None,
+) -> GcodePreflightBounds:
+    """
+    Parse G-code work-coordinate (`G0`/`G1`/`G2`/`G3`) and machine-coordinate (`G53`)
+    motion bounds in millimetres, honoring `G20`/`G21` units and `G90`/`G91` positioning.
+    """
+    text = content.decode("utf-8", errors="replace") if isinstance(content, (bytes, bytearray, memoryview)) else str(content or "")
+    if not text:
+        return GcodePreflightBounds()
+
+    unit_scale = 1.0
+    motion_mode: Optional[int] = None
+    is_relative = False
+    has_g90 = False
+    has_g91 = False
+    wcs_seen: List[str] = []
+
+    cur_x: Optional[float] = None
+    cur_y: Optional[float] = None
+    cur_z: Optional[float] = None
+    init_x = float(initial_wpos[0]) if initial_wpos is not None else 0.0
+    init_y = float(initial_wpos[1]) if initial_wpos is not None else 0.0
+    init_z = float(initial_wpos[2]) if initial_wpos is not None else 0.0
+
+    xmin, xmax = math.inf, -math.inf
+    ymin, ymax = math.inf, -math.inf
+    zmin, zmax = math.inf, -math.inf
+
+    g53_xmin, g53_xmax = math.inf, -math.inf
+    g53_ymin, g53_ymax = math.inf, -math.inf
+    g53_zmin, g53_zmax = math.inf, -math.inf
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";") or line.startswith("%"):
+            continue
+        if "(" in line:
+            line = _PAREN_COMMENT_RE.sub(" ", line)
+        semi = line.find(";")
+        if semi != -1:
+            line = line[:semi]
+        code_upper = line.strip().upper()
+        if not code_upper or code_upper == "%":
+            continue
+
+        words = _WORD_RE.findall(code_upper)
+        if not words:
+            continue
+
+        is_g53_line = False
+        non_work_line = False
+        x_val: Optional[float] = None
+        y_val: Optional[float] = None
+        z_val: Optional[float] = None
+        i_val: Optional[float] = None
+        j_val: Optional[float] = None
+
+        for letter, num_str in words:
+            try:
+                val = float(num_str)
+            except ValueError:
+                continue
+            if not math.isfinite(val):
+                continue
+            if letter == "G":
+                g_int = int(round(val))
+                if abs(val - g_int) < 1e-6:
+                    if g_int in (0, 1, 2, 3):
+                        motion_mode = g_int
+                    elif g_int == 20:
+                        unit_scale = 25.4
+                    elif g_int == 21:
+                        unit_scale = 1.0
+                    elif g_int == 90:
+                        is_relative = False
+                        has_g90 = True
+                    elif g_int == 91:
+                        is_relative = True
+                        has_g91 = True
+                    elif g_int == 80:
+                        motion_mode = None
+                    elif g_int == 53:
+                        is_g53_line = True
+                    elif 54 <= g_int <= 59:
+                        wcs_lbl = f"G{g_int}"
+                        if wcs_lbl not in wcs_seen:
+                            wcs_seen.append(wcs_lbl)
+                    elif g_int in (10, 28, 30, 92):
+                        non_work_line = True
+                elif int(val) == 38:
+                    non_work_line = True
+            elif letter == "X":
+                x_val = val * unit_scale
+            elif letter == "Y":
+                y_val = val * unit_scale
+            elif letter == "Z":
+                z_val = val * unit_scale
+            elif letter == "I":
+                i_val = val * unit_scale
+            elif letter == "J":
+                j_val = val * unit_scale
+
+        if non_work_line:
+            continue
+
+        if is_g53_line:
+            if x_val is not None:
+                g53_xmin = min(g53_xmin, x_val)
+                g53_xmax = max(g53_xmax, x_val)
+            if y_val is not None:
+                g53_ymin = min(g53_ymin, y_val)
+                g53_ymax = max(g53_ymax, y_val)
+            if z_val is not None:
+                g53_zmin = min(g53_zmin, z_val)
+                g53_zmax = max(g53_zmax, z_val)
+            continue
+
+        if motion_mode in (0, 1, 2, 3) and (x_val is not None or y_val is not None or z_val is not None):
+            prev_x = cur_x if cur_x is not None else init_x
+            prev_y = cur_y if cur_y is not None else init_y
+            prev_z = cur_z if cur_z is not None else init_z
+
+            if x_val is not None:
+                cur_x = (prev_x + x_val) if is_relative else x_val
+                xmin = min(xmin, cur_x)
+                xmax = max(xmax, cur_x)
+            if y_val is not None:
+                cur_y = (prev_y + y_val) if is_relative else y_val
+                ymin = min(ymin, cur_y)
+                ymax = max(ymax, cur_y)
+            if z_val is not None:
+                cur_z = (prev_z + z_val) if is_relative else z_val
+                zmin = min(zmin, cur_z)
+                zmax = max(zmax, cur_z)
+
+            if motion_mode in (2, 3) and (i_val is not None or j_val is not None):
+                ex = cur_x if cur_x is not None else prev_x
+                ey = cur_y if cur_y is not None else prev_y
+                cx = prev_x + (i_val or 0.0)
+                cy = prev_y + (j_val or 0.0)
+                xmin, xmax, ymin, ymax = _update_arc_cardinal_extrema(
+                    prev_x,
+                    prev_y,
+                    ex,
+                    ey,
+                    cx,
+                    cy,
+                    cw=(motion_mode == 2),
+                    xmin=xmin,
+                    xmax=xmax,
+                    ymin=ymin,
+                    ymax=ymax,
+                )
+
+    def _opt_round(v: float) -> Optional[float]:
+        return round(v, 4) if math.isfinite(v) else None
+
+    return GcodePreflightBounds(
+        xmin=_opt_round(xmin),
+        xmax=_opt_round(xmax),
+        ymin=_opt_round(ymin),
+        ymax=_opt_round(ymax),
+        zmin=_opt_round(zmin),
+        zmax=_opt_round(zmax),
+        g53_xmin=_opt_round(g53_xmin),
+        g53_xmax=_opt_round(g53_xmax),
+        g53_ymin=_opt_round(g53_ymin),
+        g53_ymax=_opt_round(g53_ymax),
+        g53_zmin=_opt_round(g53_zmin),
+        g53_zmax=_opt_round(g53_zmax),
+        has_g90=has_g90,
+        has_g91=has_g91,
+        ends_in_g91=is_relative,
+        wcs_codes=tuple(wcs_seen),
+    )
+
+
+def compute_gcode_xyz_bbox(content: bytes | str) -> Dict[str, Optional[float]]:
+    """Compute work-coordinate `{xmin, xmax, ymin, ymax, zmin, zmax}` in mm from G-code."""
+    return compute_gcode_preflight_bounds(content).work_bbox_dict()

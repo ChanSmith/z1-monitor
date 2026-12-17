@@ -28,10 +28,13 @@ import numpy as np
 
 from .camera import Z1CameraManager, generate_demo_jpeg
 from .models import (
+    CompanionClientInfo,
     CompanionLinks,
     ConnectionStatus,
     DemoStatus,
     DiscoveredMachineSnapshot,
+    EXPECTED_FIRMWARE_VERSION,
+    EXPECTED_FIRMWARE_VERSIONS,
     JobProgress,
     MachineTelemetry,
     MonitorStatus,
@@ -42,6 +45,7 @@ from .models import (
     PluginHubDetails,
     PluginHubEntry,
     RegisteredJobSummary,
+    ScheduledPauseInfo,
     SdJobVerification,
     SdTransferProgress,
     SegmentProgress,
@@ -49,24 +53,30 @@ from .models import (
 )
 from .protocol import (
     FILE_BLOCK_BYTES,
+    FRAME_CYCLE_RESUME,
     OVERRIDE_STEP_PCT,
+    SOFT_LIMIT_EPS_MM,
     DiscoveredMachine,
     MakeraZ1TcpMonitorClient,
     PoliteCoexistenceTracker,
     ProgressReply,
     Z1DiscoveryScanner,
+    Z1SoftLimitError,
     Z1Telemetry,
     Z1TransferCancelledError,
     Z1TransferError,
     Z1TransferRejectedError,
+    Z1TravelLimits,
     clamp_override_pct,
     normalize_sd_gcode_path,
 )
 from .timeline import (
     WIRELESS_PROBE_TOOL_NAME,
+    GcodePreflightBounds,
     JobTimeline,
     TimelineSegment,
     clean_job_title,
+    compute_gcode_preflight_bounds,
     parse_nc_timeline,
 )
 
@@ -429,6 +439,9 @@ class _BigChangeDigest:
     overall_pct: float
     file_pct: float
     job_label: str
+    jog_ok: bool = False
+    scheduled_pause_armed: Tuple[int, ...] = ()
+    scheduled_pause_triggered: bool = False
 
     @property
     def effective_target_tool(self) -> int:
@@ -508,6 +521,10 @@ class MonitorService:
     INTERACTIVE_POLL_SEC: float = 2.0
     BACKGROUND_ACTIVE_POLL_SEC: float = 5.0
     BACKGROUND_IDLE_POLL_SEC: float = 12.0
+    ACTION_BURST_POLL_SEC: float = 0.75
+    ACTION_BURST_WINDOW_SEC: float = 8.0
+    SCHEDULED_PAUSE_NEAR_POLL_SEC: float = 0.5
+    SCHEDULED_PAUSE_NEAR_WINDOW_SEC: float = 20.0
     PERSISTENCE_SCHEMA_VERSION: int = 1
     DEFAULT_NOTIFY_PORT: int = 8422
     MAX_NOTIFY_CLIENTS: int = 32
@@ -532,8 +549,16 @@ class MonitorService:
         loopback_target: Optional[Tuple[str, int]] = None,
         notify_repeat_delay_sec: Optional[float] = None,
         override_debounce_sec: Optional[float] = None,
+        soft_limits: Optional[Z1TravelLimits] = None,
+        enable_soft_limit_check: Optional[bool] = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._soft_limits: Z1TravelLimits = soft_limits if soft_limits is not None else Z1TravelLimits.from_env()
+        if enable_soft_limit_check is None:
+            env_sl = (os.environ.get("Z1_MONITOR_SOFT_LIMITS_ENABLED") or "true").strip().lower()
+            self._enable_soft_limit_check: bool = env_sl not in ("0", "false", "no", "off")
+        else:
+            self._enable_soft_limit_check = bool(enable_soft_limit_check)
         self._persist_io_lock = threading.Lock()
         self._listeners_lock = threading.Lock()
         self._listeners: List[Tuple[Callable[..., Any], bool]] = []
@@ -605,21 +630,30 @@ class MonitorService:
 
         # UI Activity & Adaptive Background Poll Cadence
         self._last_ui_activity_mono: Optional[float] = None
+        self._action_fast_poll_until_mono: float = -1e9
+        self._scheduled_pause_job_key: Optional[str] = None
+        self._scheduled_pause_segments: set[int] = set()
+        self._triggered_scheduled_pause: Optional[Dict[str, Any]] = None
+        self._companion_clients: Dict[str, CompanionClientInfo] = {}
         self._background_mode: bool = False
         self._effective_poll_sec: float = self.INTERACTIVE_POLL_SEC
 
         # Connection Persistence State (strict no-op on disk when `_persistence_path is None`)
         self._persistence_path: Optional[Path] = None
+        self._persisted_jobs_dir: Optional[Path] = None
         self._persisted_desired_connected: bool = False
         self._saved_host: str = ""
         self._saved_port: int = 2222
         self._saved_device_name: str = ""
         self._saved_device_version: str = ""
         self._saved_model_id: Optional[int] = None
+        self._saved_last_job_filename: str = ""
 
         # Live Z1 Telemetry, Auto-SD Session State & TCP/UDP Clients
         self._live_mode: bool = False
         self._live_telem = Z1Telemetry()
+        self._live_light_on: Optional[bool] = None
+        self._live_light_diagnose_requested: bool = False
         self._live_sd_filename: Optional[str] = None
         self._live_sd_path: Optional[str] = None
         self._live_sd_size_bytes: Optional[int] = None
@@ -663,6 +697,7 @@ class MonitorService:
             on_progress=self._on_live_progress,
             on_connection_change=self._on_live_connection_change,
             on_before_poll=self._on_before_tcp_poll,
+            on_diagnose=self._on_live_diagnose,
         )
 
         # Demo Simulator State
@@ -671,6 +706,7 @@ class MonitorService:
         self._demo_speed_mult: float = 1.0
         self._demo_feed_override_pct: float = 100.0
         self._demo_spindle_override_pct: float = 100.0
+        self._demo_light_on: bool = True
         self._demo_state: str = "Idle"
         self._demo_t_base: float = 0.0
         self._demo_line: int = 0
@@ -681,12 +717,13 @@ class MonitorService:
         self._demo_completed_swaps: set[int] = set()
         self._demo_last_tick_mono: float = time.monotonic()
 
-        # Populate virtual SD & register built-in 3-tool medallion sample job immediately
+        # Populate virtual SD & register built-in 3-tool medallion sample job for Demo mode
+        # (select=False so cold-start never shows a fake demo job when no real job is loaded)
         demo_fname, demo_nc = _build_builtin_demo_nc()
         sec_fname, sec_nc = _build_secondary_demo_sd_nc()
         self._demo_sd_files[self._norm_key(demo_fname)] = (demo_fname, demo_nc.encode("utf-8"))
         self._demo_sd_files[self._norm_key(sec_fname)] = (sec_fname, sec_nc.encode("utf-8"))
-        self.register_gcode(demo_fname, demo_nc, source="builtin", select=True, persist=False)
+        self.register_gcode(demo_fname, demo_nc, source="builtin", select=False, persist=False)
 
         with self._lock:
             self._last_big_change_digest = self._capture_big_change_digest_locked()
@@ -1089,6 +1126,15 @@ class MonitorService:
             active_job_key = str(self._active_job_key or "")
             raw_job_label = self._live_sd_filename or ""
 
+        sp_armed: Tuple[int, ...] = ()
+        sp_triggered = False
+        if job_loaded and job_filename_key:
+            if self._scheduled_pause_job_key == job_filename_key and self._scheduled_pause_segments:
+                sp_armed = tuple(sorted(self._scheduled_pause_segments))
+            trig = self._triggered_scheduled_pause
+            if trig is not None and trig.get("job_key") == job_filename_key:
+                sp_triggered = True
+
         return _BigChangeDigest(
             mode=mode,
             connected=connected,
@@ -1107,12 +1153,17 @@ class MonitorService:
             overall_pct=overall_pct,
             file_pct=file_pct,
             job_label=_sanitize_notify_job_label(raw_job_label, max_chars=48),
+            jog_ok=bool(self._can_manual_jog_locked()) if connected else False,
+            scheduled_pause_armed=sp_armed,
+            scheduled_pause_triggered=sp_triggered,
         )
 
     @staticmethod
     def _classify_big_change(prev: _BigChangeDigest, cur: _BigChangeDigest) -> Optional[str]:
         if prev.mode != cur.mode or prev.connected != cur.connected:
             return "connection_change"
+        if cur.scheduled_pause_triggered and not prev.scheduled_pause_triggered:
+            return "scheduled_pause"
         if prev.state_low != cur.state_low:
             if cur.state_low == "tool":
                 return "tool_change"
@@ -1125,6 +1176,13 @@ class MonitorService:
             ):
                 return "job_completed"
             return "state_change"
+        if prev.jog_ok != cur.jog_ok:
+            return "state_change"
+        if (
+            prev.scheduled_pause_armed != cur.scheduled_pause_armed
+            or prev.scheduled_pause_triggered != cur.scheduled_pause_triggered
+        ):
+            return "scheduled_pause"
         if (
             prev.active_job_key != cur.active_job_key
             or prev.job_loaded != cur.job_loaded
@@ -1384,7 +1442,7 @@ class MonitorService:
     def _build_persistence_payload_locked(self) -> Optional[Dict[str, Any]]:
         if self._persistence_path is None:
             return None
-        return {
+        payload: Dict[str, Any] = {
             "version": self.PERSISTENCE_SCHEMA_VERSION,
             "host": str(self._saved_host or ""),
             "port": int(self._saved_port or 2222),
@@ -1394,6 +1452,34 @@ class MonitorService:
             "model_id": self._saved_model_id,
             "updated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        if self._saved_last_job_filename:
+            payload["last_job_filename"] = str(self._saved_last_job_filename)
+        return payload
+
+    def _persist_cached_job_file(self, clean_name: str, raw_bytes: bytes) -> None:
+        """Persist a real `.nc` job copy under `<cache_dir>/cached_jobs/` so cold restarts
+        can instantly re-pair an active Z1 job without waiting for a full SD download."""
+        with self._lock:
+            jobs_dir = self._persisted_jobs_dir
+        if jobs_dir is None or not clean_name or not raw_bytes:
+            return
+        try:
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+            dst = jobs_dir / clean_name
+            dst.write_bytes(raw_bytes)
+            # Prune oldest cached `.nc` files beyond 12 to keep cache bounded
+            files = sorted(
+                (p for p in jobs_dir.iterdir() if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old_p in files[12:]:
+                try:
+                    old_p.unlink()
+                except OSError:
+                    pass
+        except OSError as exc:
+            logger.debug("Skipping cached_jobs write for %s: %s", clean_name, exc)
 
     def _write_persistence_snapshot(self, payload: Optional[Dict[str, Any]]) -> None:
         if payload is None:
@@ -1471,8 +1557,11 @@ class MonitorService:
                 logger.warning("Ignoring unreadable monitor_connection.json at %s: %s", target, exc)
 
         restore_target: Optional[Tuple[str, int]] = None
+        jobs_dir = target.parent / "cached_jobs"
+        saved_last_job = ""
         with self._lock:
             self._persistence_path = target
+            self._persisted_jobs_dir = jobs_dir
             if doc is not None:
                 host = str(doc.get("host") or "").strip()
                 raw_port = doc.get("port")
@@ -1492,14 +1581,52 @@ class MonitorService:
                         model_id = None
 
                 desired = bool(doc.get("desired_connected", False)) and bool(host) and port != 82
+                saved_last_job = str(doc.get("last_job_filename") or "").strip()
                 self._saved_host = host
                 self._saved_port = port
                 self._saved_device_name = str(doc.get("device_name") or "").strip()
                 self._saved_device_version = str(doc.get("device_version") or "").strip()
                 self._saved_model_id = model_id
+                self._saved_last_job_filename = saved_last_job
                 self._persisted_desired_connected = desired
                 if auto_restore and desired:
                     restore_target = (host, port)
+
+        # Pre-load cached `.nc` files into registry (select=False!) so no job is shown by default
+        # on cold-start, yet a matching active CNC job re-pairs immediately upon connection.
+        if jobs_dir.is_dir():
+            try:
+                cached_files = sorted(
+                    (p for p in jobs_dir.iterdir() if p.is_file()),
+                    key=lambda p: (
+                        0 if (saved_last_job and self._norm_key(p.name) == self._norm_key(saved_last_job)) else 1,
+                        -p.stat().st_mtime,
+                    ),
+                )
+                for p in cached_files[:12]:
+                    try:
+                        raw_b = p.read_bytes()
+                        if not raw_b:
+                            continue
+                        safe_nm = self._safe_filename(p.name)
+                        k = self._norm_key(safe_nm)
+                        tl_cached = parse_nc_timeline(raw_b, filename=safe_nm)
+                        entry_cached = RegisteredJobEntry(
+                            filename=safe_nm,
+                            source="cache",
+                            timeline=tl_cached,
+                            registered_at=p.stat().st_mtime,
+                            raw_bytes=raw_b,
+                            raw_size_bytes=len(raw_b),
+                            source_path=p,
+                        )
+                        with self._lock:
+                            if k not in self._jobs:
+                                self._store_job_entry_locked(k, entry_cached)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
 
         if restore_target is not None:
             try:
@@ -1509,6 +1636,17 @@ class MonitorService:
                 logger.warning("Skipping invalid persisted Z1 connection target %r: %s", restore_target, exc)
                 return False
         return False
+
+    def _trigger_action_poll_burst_locked(self, now_mono: Optional[float] = None) -> None:
+        """Briefly accelerate Z1 TCP status polling after a remote command so multi-step
+        transitions (Run->Hold, Abort->Idle + spindle spindown unlocking jog_ok) propagate fast."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self._action_fast_poll_until_mono = max(
+            self._action_fast_poll_until_mono,
+            now + self.ACTION_BURST_WINDOW_SEC,
+        )
+        self._refresh_poll_cadence_locked(now)
+        self.tcp_client.wake_poll()
 
     def _refresh_poll_cadence_locked(
         self,
@@ -1520,7 +1658,11 @@ class MonitorService:
             self._last_ui_activity_mono is not None
             and (now - self._last_ui_activity_mono) <= self.UI_ACTIVE_WINDOW_SEC
         )
-        if not self._live_mode or ui_active:
+        in_action_burst = self._live_mode and now < self._action_fast_poll_until_mono
+        if in_action_burst:
+            poll_sec = self.ACTION_BURST_POLL_SEC
+            bg_mode = not ui_active
+        elif not self._live_mode or ui_active:
             poll_sec = self.INTERACTIVE_POLL_SEC
             bg_mode = False
         else:
@@ -1536,12 +1678,288 @@ class MonitorService:
             else:
                 poll_sec = self.BACKGROUND_IDLE_POLL_SEC
 
+        near_sp_eta = self._nearest_scheduled_pause_eta_locked()
+        if (
+            self._live_mode
+            and near_sp_eta is not None
+            and near_sp_eta <= self.SCHEDULED_PAUSE_NEAR_WINDOW_SEC
+        ):
+            poll_sec = min(poll_sec, self.SCHEDULED_PAUSE_NEAR_POLL_SEC)
+
         self._effective_poll_sec = poll_sec
         self._background_mode = bg_mode
         self.tcp_client.tracker.set_poll_interval(poll_sec)
         if tracker is not None and tracker is not self.tcp_client.tracker:
             tracker.set_poll_interval(poll_sec)
         return poll_sec, bg_mode
+
+    # ------------------------------------------------------------------
+    # Scheduled Pause After Operation Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_segment_pause_eligible(segments: Sequence[Any], idx: int) -> bool:
+        if idx < 0 or idx >= len(segments) - 1:
+            return False
+        seg = segments[idx]
+        if str(getattr(seg, "status", "upcoming") or "upcoming").lower() == "completed":
+            return False
+        next_seg = segments[idx + 1]
+        if bool(getattr(next_seg, "requires_tool_change", False)):
+            return False
+        return True
+
+    @staticmethod
+    def _segment_pause_ineligible_reason(segments: Sequence[Any], idx: int) -> str:
+        if idx < 0 or idx >= len(segments):
+            return f"Operation index {idx} out of range"
+        if idx >= len(segments) - 1:
+            return "Cannot schedule a pause after the final operation"
+        seg = segments[idx]
+        if str(getattr(seg, "status", "upcoming") or "upcoming").lower() == "completed":
+            return f"Operation '{getattr(seg, 'name', '') or f'Op {idx + 1}'}' is already completed"
+        next_seg = segments[idx + 1]
+        if bool(getattr(next_seg, "requires_tool_change", False)):
+            return "Next operation already pauses for a tool change"
+        return "Operation is not eligible for a scheduled pause"
+
+    def _clear_scheduled_pauses_locked(self, *, clear_triggered: bool = True) -> None:
+        self._scheduled_pause_segments.clear()
+        self._scheduled_pause_job_key = None
+        if clear_triggered:
+            self._triggered_scheduled_pause = None
+
+    def _ensure_scheduled_pause_job_locked(self, job_key: Optional[str]) -> None:
+        if not job_key:
+            self._clear_scheduled_pauses_locked(clear_triggered=True)
+            return
+        if self._scheduled_pause_job_key is not None and self._scheduled_pause_job_key != job_key:
+            self._scheduled_pause_segments.clear()
+            self._triggered_scheduled_pause = None
+        self._scheduled_pause_job_key = job_key
+
+    def _nearest_scheduled_pause_eta_locked(self) -> Optional[float]:
+        if not self._live_mode or not self._scheduled_pause_segments:
+            return None
+        state_low = str(self._live_telem.state or "").strip().lower()
+        if state_low != "run":
+            return None
+        entry = self._get_active_entry_locked()
+        if entry is None:
+            return None
+        job_key = self._norm_key(entry.filename)
+        if self._scheduled_pause_job_key != job_key:
+            return None
+        if self._live_sd_filename and self._norm_key(self._live_sd_filename) != job_key:
+            return None
+        tl = entry.timeline
+        if not tl.segments or tl.total_lines <= 0 or len(tl.t_cum) == 0:
+            return None
+        eff_line = int(self._live_telem.played_lines or 0)
+        if eff_line <= 0 and float(self._live_telem.file_pct or 0.0) > 0.0:
+            eff_line = int(round((min(100.0, max(0.0, float(self._live_telem.file_pct))) / 100.0) * tl.total_lines))
+        eff_line = max(0, min(tl.total_lines, eff_line))
+        t_now = float(tl.t_cum[eff_line])
+        ov_factor = max(0.1, float(self._live_telem.feed_override_pct or 100.0) / 100.0)
+        best_eta: Optional[float] = None
+        for idx in sorted(self._scheduled_pause_segments):
+            if 0 <= idx < len(tl.segments):
+                end_ln = max(0, min(tl.total_lines, int(tl.segments[idx].end_line)))
+                t_end = float(tl.t_cum[end_ln])
+                eta = max(0.0, (t_end - t_now) / ov_factor)
+                if best_eta is None or eta < best_eta:
+                    best_eta = eta
+        return best_eta
+
+    def _check_live_scheduled_pause_locked(
+        self,
+        telem: Z1Telemetry,
+        prev_state_low: str,
+        now_mono: float,
+    ) -> bool:
+        """
+        Inspect live telemetry against armed operation-end pauses.
+        Returns True when the caller should send `suspend` (`0xA2 b"suspend"`) to pause the Z1.
+        """
+        state_low = str(telem.state or "Idle").strip().lower()
+        trig = self._triggered_scheduled_pause
+        if trig is not None:
+            if state_low in ("hold", "pause"):
+                trig["observed_hold"] = True
+            elif state_low in ("idle", "sleep", "tool", "alarm", "disconnected"):
+                self._triggered_scheduled_pause = None
+            elif state_low == "run":
+                if trig.get("observed_hold") or prev_state_low in ("hold", "pause"):
+                    self._triggered_scheduled_pause = None
+                elif (now_mono - float(trig.get("triggered_mono") or 0.0)) > 5.0:
+                    self._triggered_scheduled_pause = None
+
+        if state_low != "run" or not self._scheduled_pause_segments:
+            return False
+
+        entry = self._get_active_entry_locked()
+        if entry is None:
+            return False
+        job_key = self._norm_key(entry.filename)
+        if self._scheduled_pause_job_key != job_key:
+            return False
+        if self._live_sd_filename and self._norm_key(self._live_sd_filename) != job_key:
+            return False
+
+        tl = entry.timeline
+        if not tl.segments or tl.total_lines <= 0:
+            return False
+        eff_line = int(telem.played_lines or 0)
+        if eff_line <= 0 and float(telem.file_pct or 0.0) > 0.0:
+            eff_line = int(round((min(100.0, max(0.0, float(telem.file_pct))) / 100.0) * tl.total_lines))
+        eff_line = max(0, min(tl.total_lines, eff_line))
+        if eff_line <= 0:
+            return False
+
+        for idx in sorted(self._scheduled_pause_segments):
+            if idx < 0 or idx >= len(tl.segments) - 1:
+                self._scheduled_pause_segments.discard(idx)
+                continue
+            seg = tl.segments[idx]
+            if eff_line >= int(seg.end_line):
+                # Disarm this pause (and any earlier missed armed indices) and trigger safe suspend
+                for old_idx in [i for i in self._scheduled_pause_segments if i <= idx]:
+                    self._scheduled_pause_segments.discard(old_idx)
+                self._triggered_scheduled_pause = {
+                    "segment_index": int(seg.index),
+                    "segment_name": str(seg.name or f"Op {seg.index + 1}"),
+                    "job_key": job_key,
+                    "triggered_mono": now_mono,
+                    "observed_hold": False,
+                }
+                self._trigger_action_poll_burst_locked(now_mono)
+                return True
+        return False
+
+    def set_scheduled_pause(
+        self,
+        *,
+        segment_index: Optional[int] = None,
+        enabled: Optional[bool] = None,
+        action: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Arm, disarm, toggle, or clear automatic safe-pause (`suspend`) triggers at the
+        end of specific operations in the active `.nc` job timeline.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if self._demo_active:
+                self._advance_demo_locked(now)
+            entry = self._get_active_entry_locked()
+            live_unmatched_sd = (
+                self._live_mode
+                and bool(self._live_sd_filename)
+                and (
+                    entry is None
+                    or self._norm_key(entry.filename) != self._norm_key(self._live_sd_filename)
+                )
+            )
+            if live_unmatched_sd:
+                raise RuntimeError("Active CNC job timeline is still syncing; try again once loaded")
+            if entry is None or not entry.timeline.segments:
+                raise RuntimeError("No job timeline loaded")
+
+            job_key = self._norm_key(entry.filename)
+            self._ensure_scheduled_pause_job_locked(job_key)
+            tl = entry.timeline
+
+            if self._demo_active:
+                played_ln = self._demo_line
+                file_pct = (
+                    (self._demo_t_base / tl.base_total_sec) * 100.0
+                    if tl.base_total_sec > 1e-6
+                    else 0.0
+                )
+                elapsed_s = self._demo_elapsed_sec
+                feed_ov = self._demo_feed_override_pct or 100.0
+                mach_state = self._demo_state or "Idle"
+                act_t = self._demo_active_tool
+                targ_t = self._demo_target_tool
+            elif self._live_mode:
+                lt = self._live_telem
+                played_ln = int(lt.played_lines or 0)
+                file_pct = float(lt.file_pct or 0.0)
+                elapsed_s = float(lt.elapsed_sec or 0.0)
+                feed_ov = float(lt.feed_override_pct or 100.0)
+                mach_state = str(lt.state or "Idle")
+                act_t = int(lt.active_tool) if lt.active_tool is not None else -1
+                targ_t = lt.target_tool
+            else:
+                played_ln = 0
+                file_pct = 0.0
+                elapsed_s = 0.0
+                feed_ov = 100.0
+                mach_state = "Idle"
+                act_t = -1
+                targ_t = None
+
+            eval_res = tl.evaluate_progress_model(
+                played_line=played_ln,
+                pct=file_pct,
+                elapsed_s=elapsed_s,
+                feed_override_pct=feed_ov,
+                state=mach_state,
+                active_tool=act_t,
+                target_tool=targ_t,
+            )
+            segs = eval_res.segments
+            act_low = str(action or "").strip().lower()
+
+            if act_low in ("clear", "clear_all", "clear_scheduled_pauses"):
+                self._scheduled_pause_segments.clear()
+                self._refresh_poll_cadence_locked(now)
+                res_payload: Dict[str, Any] = {
+                    "ok": True,
+                    "action": "clear_all",
+                    "armed_segments": [],
+                }
+            else:
+                if act_low in ("toggle_current", "toggle_pause_after_current"):
+                    target_idx = int(eval_res.current_segment_index)
+                    res_action = "toggle_pause_after_current"
+                else:
+                    if segment_index is None or isinstance(segment_index, bool):
+                        raise ValueError("Expected 'segment_index' or action='toggle_current'|'clear_all'")
+                    target_idx = int(segment_index)
+                    res_action = "set_scheduled_pause"
+
+                if target_idx < 0 or target_idx >= len(segs):
+                    raise ValueError(f"Operation index {target_idx} out of range (0..{len(segs) - 1})")
+
+                want_enabled = (
+                    (target_idx not in self._scheduled_pause_segments)
+                    if enabled is None
+                    else bool(enabled)
+                )
+                if want_enabled and not self._is_segment_pause_eligible(segs, target_idx):
+                    raise RuntimeError(self._segment_pause_ineligible_reason(segs, target_idx))
+
+                if want_enabled:
+                    self._scheduled_pause_segments.add(target_idx)
+                else:
+                    self._scheduled_pause_segments.discard(target_idx)
+
+                self._refresh_poll_cadence_locked(now)
+                if self._live_mode and self.tcp_client.connected:
+                    self.tcp_client.wake_poll()
+
+                res_payload = {
+                    "ok": True,
+                    "action": res_action,
+                    "segment_index": target_idx,
+                    "segment_name": segs[target_idx].name,
+                    "enabled": want_enabled,
+                    "armed_segments": sorted(self._scheduled_pause_segments),
+                }
+
+        self._notify_listeners()
+        self._notify_evt.set()
+        return res_payload
 
     def _on_before_tcp_poll(self, tracker: PoliteCoexistenceTracker, now_mono: float) -> None:
         promoted = False
@@ -1554,6 +1972,83 @@ class MonitorService:
             self._notify_listeners()
         if auto_dl_spec is not None:
             self._spawn_auto_sd_task(auto_dl_spec)
+
+    def record_companion_client(
+        self,
+        *,
+        device: str,
+        fw_version: Optional[str],
+        client_ip: str = "",
+        now_epoch: Optional[float] = None,
+    ) -> CompanionClientInfo:
+        """Record a polling companion display and detect firmware version mismatches."""
+        dev_clean = re.sub(r"[^a-zA-Z0-9._-]", "", str(device or "unknown").strip())[:32] or "unknown"
+        dev_low = dev_clean.lower()
+        from .firmware_version import get_expected_firmware_version
+
+        fallback_ver = EXPECTED_FIRMWARE_VERSIONS.get(dev_low, EXPECTED_FIRMWARE_VERSION)
+        expected = get_expected_firmware_version(dev_low, fallback=fallback_ver)
+        raw_fw = str(fw_version or "").strip()
+        if not raw_fw:
+            reported = "legacy"
+            mismatch = True
+        else:
+            reported = raw_fw.lstrip("vV")[:24] or "legacy"
+            mismatch = reported != expected.lstrip("vV")
+        ip_clean = str(client_ip or "").strip()[:48]
+        ts = float(now_epoch) if now_epoch is not None else time.time()
+        info = CompanionClientInfo(
+            device=dev_clean,
+            ip=ip_clean,
+            fw_version=reported,
+            expected_version=expected,
+            mismatch=mismatch,
+            last_seen_epoch=ts,
+        )
+        key = f"{dev_low}@{ip_clean or 'local'}"
+        with self._lock:
+            # When a device upgrades from pre-versioning ("legacy") firmware to versioned firmware
+            # at the same IP, immediately evict the stale legacy entry so the warning clears right away.
+            if reported != "legacy":
+                stale_legacy = [
+                    k
+                    for k, v in self._companion_clients.items()
+                    if v.ip == ip_clean and v.fw_version == "legacy"
+                ]
+                for k in stale_legacy:
+                    self._companion_clients.pop(k, None)
+            self._companion_clients[key] = info
+            cutoff = ts - 600.0
+            stale = [k for k, v in self._companion_clients.items() if v.last_seen_epoch < cutoff]
+            for k in stale:
+                self._companion_clients.pop(k, None)
+        return info
+
+    def _list_companion_clients_locked(self, now_epoch: Optional[float] = None) -> List[CompanionClientInfo]:
+        from .firmware_version import get_expected_firmware_version
+
+        ts = float(now_epoch) if now_epoch is not None else time.time()
+        cutoff = ts - 600.0
+        stale = [k for k, v in self._companion_clients.items() if v.last_seen_epoch < cutoff]
+        for k in stale:
+            self._companion_clients.pop(k, None)
+        out: List[CompanionClientInfo] = []
+        for v in self._companion_clients.values():
+            dev_low = v.device.lower()
+            fallback_ver = EXPECTED_FIRMWARE_VERSIONS.get(dev_low, EXPECTED_FIRMWARE_VERSION)
+            live_exp = get_expected_firmware_version(dev_low, fallback=fallback_ver)
+            live_mismatch = (v.fw_version == "legacy") or (v.fw_version.lstrip("vV") != live_exp.lstrip("vV"))
+            out.append(
+                CompanionClientInfo(
+                    device=v.device,
+                    ip=v.ip,
+                    fw_version=v.fw_version,
+                    expected_version=live_exp,
+                    mismatch=live_mismatch,
+                    last_seen_epoch=v.last_seen_epoch,
+                )
+            )
+        return sorted(out, key=lambda c: c.last_seen_epoch, reverse=True)
 
     def note_ui_activity(self) -> None:
         now = time.monotonic()
@@ -2066,9 +2561,15 @@ class MonitorService:
                 self._active_job_reload_gen += 1
             return True, _maybe_verify_promoted_cand(mem_cand)
 
+        disk_dirs: List[Path] = []
+        if self._persisted_jobs_dir is not None and self._persisted_jobs_dir.is_dir():
+            disk_dirs.append(self._persisted_jobs_dir)
         if self._uploads_dir.is_dir():
+            disk_dirs.append(self._uploads_dir)
+
+        for search_dir in disk_dirs:
             try:
-                for p in self._uploads_dir.iterdir():
+                for p in search_dir.iterdir():
                     if not p.is_file() or self._norm_key(p.name) != target_key:
                         continue
                     if req_size is not None:
@@ -2080,7 +2581,7 @@ class MonitorService:
                     try:
                         disk_bytes = p.read_bytes()
                     except OSError:
-                            continue
+                        continue
                     if not disk_bytes:
                         continue
                     if stale_entry is not None and disk_bytes == stale_entry.raw_bytes:
@@ -2570,7 +3071,7 @@ class MonitorService:
             else:
                 self._staged_bridge_jobs.pop(norm_key, None)
                 self._store_job_entry_locked(norm_key, new_entry)
-                if select or force_select or self._active_job_key is None:
+                if select or force_select:
                     self._active_job_key = norm_key
                     if self._demo_active:
                         self._reset_demo_progress_locked(timeline)
@@ -2583,6 +3084,12 @@ class MonitorService:
                     self._active_job_key = norm_key
                 cached_only = bool(not select and not force_select and self._active_job_key != norm_key)
 
+            persist_snapshot: Optional[Dict[str, Any]] = None
+            if src_low != "builtin" and not cached_only and self._active_job_key == norm_key:
+                if self._saved_last_job_filename != clean_name:
+                    self._saved_last_job_filename = clean_name
+                    persist_snapshot = self._build_persistence_payload_locked()
+
             if (
                 not cached_only
                 and not prev_was_live_unmatched
@@ -2594,6 +3101,10 @@ class MonitorService:
 
             self._last_register_meta = (cached_only, clean_name)
 
+        if persist and src_low != "builtin":
+            self._persist_cached_job_file(clean_name, raw_bytes)
+        if persist_snapshot is not None:
+            self._write_persistence_snapshot(persist_snapshot)
         self._notify_listeners()
         return timeline, cached_only, clean_name
 
@@ -3051,27 +3562,38 @@ class MonitorService:
 
     def select_job(self, filename: str) -> bool:
         key = self._norm_key(filename)
+        persist_snapshot: Optional[Dict[str, Any]] = None
+        persist_file: Optional[Tuple[str, bytes]] = None
         with self._lock:
             if key not in self._jobs:
                 return False
             prev_key = self._active_job_key
             self._active_job_key = key
+            entry = self._jobs[key]
             if prev_key == key:
                 self._active_job_reload_gen += 1
+            if prev_key != key or self._demo_active:
+                self._clear_scheduled_pauses_locked(clear_triggered=True)
             if self._demo_active:
-                self._reset_demo_progress_locked(self._jobs[key].timeline)
+                self._reset_demo_progress_locked(entry.timeline)
             elif prev_key != key and not (self._live_mode and self._live_sd_filename):
                 self._reset_monotonic_elapsed_locked(0.0, mode=None, job_key=key, prev_state="Idle")
+            if entry.source != "builtin":
+                if entry.raw_bytes:
+                    persist_file = (entry.filename, entry.raw_bytes)
+                if self._saved_last_job_filename != entry.filename:
+                    self._saved_last_job_filename = entry.filename
+                    persist_snapshot = self._build_persistence_payload_locked()
+        if persist_file is not None:
+            self._persist_cached_job_file(persist_file[0], persist_file[1])
+        if persist_snapshot is not None:
+            self._write_persistence_snapshot(persist_snapshot)
         self._notify_listeners()
         return True
 
     def _get_active_entry_locked(self) -> Optional[RegisteredJobEntry]:
         if self._active_job_key and self._active_job_key in self._jobs:
             return self._jobs[self._active_job_key]
-        if self._jobs:
-            first_key = next(reversed(self._jobs.keys()))
-            self._active_job_key = first_key
-            return self._jobs[first_key]
         return None
 
     def _reset_monotonic_elapsed_locked(
@@ -3235,11 +3757,37 @@ class MonitorService:
             self._write_persistence_snapshot(persist_snapshot)
         self._notify_listeners()
 
+    def _on_live_diagnose(self, diag: Dict[str, Any], tracker: PoliteCoexistenceTracker) -> None:
+        _ = tracker
+        changed = False
+        with self._lock:
+            if "light_on" in diag:
+                new_val = bool(diag["light_on"])
+                if self._live_light_on != new_val:
+                    self._live_light_on = new_val
+                    changed = True
+                self._live_light_diagnose_requested = True
+        if changed:
+            self._notify_listeners()
+            self._notify_evt.set()
+
     def _on_live_telemetry(self, telem: Z1Telemetry, tracker: PoliteCoexistenceTracker) -> None:
         persist_snapshot: Optional[Dict[str, Any]] = None
         auto_dl_spec: Optional[_AutoSdTaskSpec] = None
+        should_request_diag = False
+        should_send_scheduled_suspend = False
         now = time.monotonic()
         with self._lock:
+            if tracker.light_on is not None:
+                self._live_light_on = bool(tracker.light_on)
+            elif (
+                self._live_light_on is None
+                and not self._live_light_diagnose_requested
+                and tracker.last_poll_tx_mono > 0.0
+                and not tracker.in_sd_backoff(now)
+            ):
+                self._live_light_diagnose_requested = True
+                should_request_diag = True
             self._sync_tracker_external_sd_activity_locked(tracker)
             prev_telem = self._live_telem
             prev_state_low = str(prev_telem.state or "Idle").strip().lower()
@@ -3269,6 +3817,7 @@ class MonitorService:
                 if prev_sd and self._norm_key(prev_sd) != self._norm_key(tracker.sd_filename):
                     self._live_sd_size_bytes = tracker.sd_size_bytes
                     self._clear_auto_sd_session_locked()
+                    self._clear_scheduled_pauses_locked(clear_triggered=True)
                 elif self._live_sd_size_bytes is None and tracker.sd_size_bytes is not None:
                     self._live_sd_size_bytes = int(tracker.sd_size_bytes)
             elif self._live_sd_from_tracker:
@@ -3279,6 +3828,7 @@ class MonitorService:
                 self._live_sd_from_tracker = False
                 self._force_completed_idle_verify = False
                 self._clear_auto_sd_session_locked()
+                self._clear_scheduled_pauses_locked(clear_triggered=True)
             elif self._live_sd_filename is not None and not telem.has_p_field and state_low in ("idle", "sleep"):
                 self._live_sd_filename = None
                 self._live_sd_path = None
@@ -3286,6 +3836,7 @@ class MonitorService:
                 self._live_est_sec = None
                 self._force_completed_idle_verify = False
                 self._clear_auto_sd_session_locked()
+                self._clear_scheduled_pauses_locked(clear_triggered=True)
 
             if state_low in ("idle", "sleep"):
                 if self._auto_sd_rejected:
@@ -3328,6 +3879,7 @@ class MonitorService:
 
             if telem_regressed:
                 self._clear_auto_sd_session_locked()
+                self._clear_scheduled_pauses_locked(clear_triggered=True)
                 if self._live_sd_filename:
                     self._promote_staged_bridge_jobs_locked(self._norm_key(self._live_sd_filename))
 
@@ -3342,6 +3894,11 @@ class MonitorService:
             telem.elapsed_sec = clamped_elap
             self._live_telem = telem
             self._update_live_mismatch_streaks_locked(telem)
+            should_send_scheduled_suspend = self._check_live_scheduled_pause_locked(
+                telem,
+                prev_state_low,
+                now,
+            )
 
             if self._staged_bridge_jobs and not self._has_ongoing_active_job_locked():
                 self._promote_staged_bridge_jobs_locked()
@@ -3356,6 +3913,18 @@ class MonitorService:
                 persist_snapshot = self._build_persistence_payload_locked()
             self._refresh_poll_cadence_locked(now, tracker=tracker)
             _, auto_dl_spec = self._reconcile_live_job_locked(now)
+        if should_send_scheduled_suspend:
+            try:
+                sent_sp = self.tcp_client.send_realtime_control("suspend")
+                if not sent_sp:
+                    logger.warning("Scheduled pause triggered, but TCP :2222 suspend send returned False")
+            except Exception as exc:
+                logger.warning("Failed to send scheduled pause suspend command: %s", exc)
+        if should_request_diag:
+            try:
+                self.tcp_client.request_diagnose()
+            except Exception:
+                pass
         if persist_snapshot is not None:
             self._write_persistence_snapshot(persist_snapshot)
         if auto_dl_spec is not None:
@@ -3378,6 +3947,7 @@ class MonitorService:
                 )
                 if not same_job or is_open_or_restart:
                     self._clear_auto_sd_session_locked()
+                    self._clear_scheduled_pauses_locked(clear_triggered=True)
 
                 self._live_sd_filename = clean_fn
                 if sd_path_val:
@@ -3435,6 +4005,7 @@ class MonitorService:
                     self._live_sd_from_tracker = False
                     self._live_est_sec = None
                     self._clear_auto_sd_session_locked()
+                    self._clear_scheduled_pauses_locked(clear_triggered=True)
                 if self._staged_bridge_jobs and not self._has_ongoing_active_job_locked():
                     self._promote_staged_bridge_jobs_locked()
         if auto_dl_spec is not None:
@@ -3446,6 +4017,10 @@ class MonitorService:
         persist_snapshot: Optional[Dict[str, Any]] = None
         now = time.monotonic()
         with self._lock:
+            self._live_light_diagnose_requested = False
+            if not connected:
+                self._live_light_on = None
+                self._triggered_scheduled_pause = None
             if connected and self._live_mode:
                 self._reverify_on_next_run = True
                 self._last_tracker_ext_sd_seq = int(
@@ -3480,6 +4055,7 @@ class MonitorService:
         self._demo_completed_swaps = set()
         self._demo_pending_swap_seg = None
         self._demo_target_tool = None
+        self._clear_scheduled_pauses_locked(clear_triggered=True)
         first_seg = timeline.segments[0] if timeline.segments else None
         self._demo_active_tool = (
             first_seg.tool_number
@@ -3507,9 +4083,14 @@ class MonitorService:
                 self._promote_staged_bridge_jobs_locked()
             entry = self._get_active_entry_locked()
             if entry is None:
-                demo_fname, demo_nc = _build_builtin_demo_nc()
-                self.register_gcode(demo_fname, demo_nc, source="builtin", select=True, persist=False)
-                entry = self._get_active_entry_locked()
+                demo_key = self._norm_key("coincam_demo_medallion_40mm.nc")
+                if demo_key in self._jobs:
+                    self._active_job_key = demo_key
+                    entry = self._jobs[demo_key]
+                else:
+                    demo_fname, demo_nc = _build_builtin_demo_nc()
+                    self.register_gcode(demo_fname, demo_nc, source="builtin", select=True, persist=False)
+                    entry = self._get_active_entry_locked()
             assert entry is not None
             self._demo_active = True
             self._demo_paused = False
@@ -3529,6 +4110,10 @@ class MonitorService:
             self._demo_target_tool = None
             self._demo_pending_swap_seg = None
             self._demo_completed_swaps.clear()
+            self._clear_scheduled_pauses_locked(clear_triggered=True)
+            active_now = self._get_active_entry_locked()
+            if active_now is not None and active_now.source == "builtin":
+                self._active_job_key = None
             if self._staged_bridge_jobs:
                 self._promote_staged_bridge_jobs_locked()
             self._reset_monotonic_elapsed_locked(0.0, mode="disconnected", job_key=None, prev_state="Idle")
@@ -3547,6 +4132,7 @@ class MonitorService:
                 self._demo_state = state_label
             elif not next_paused and self._demo_state in ("Pause", "Hold"):
                 self._demo_state = "Run"
+                self._triggered_scheduled_pause = None
             self._demo_last_tick_mono = time.monotonic()
         self._notify_listeners()
 
@@ -3567,23 +4153,29 @@ class MonitorService:
     def _can_manual_jog_locked(self, now_mono: Optional[float] = None) -> bool:
         """
         Return True when manual jog / goto commands are safe to execute:
-        - Demo mode: Idle or Paused.
-        - Live TCP :2222 mode: Connected, NO SD job / spindle running, and either
-          Idle / Check / Jog OR in Run immediately following our own manual jog
-          command (so continuous joystick pulses and rapid taps do not lock
-          themselves out while the Z1 executes the previous jog move).
+        - Demo mode: Idle, Hold, Pause, or Paused.
+        - Live TCP :2222 mode: Connected, spindle stopped (`rpm < 10`), and either:
+          * In Hold / Pause state (allows moving the tool out of the way to access
+            the workpiece during a paused job; Makera Z1 `resume` restores XYZ), OR
+          * No active SD job running AND in Idle / Check / Jog (or briefly in Run
+            immediately following our own manual jog command so rapid taps and
+            continuous joystick pulses do not self-lockout).
         """
         if self._demo_active:
-            return self._demo_state.strip().lower() == "idle" or bool(self._demo_paused)
+            return self._demo_state.strip().lower() in ("idle", "hold", "pause") or bool(self._demo_paused)
         if not (self._live_mode and self.tcp_client.connected):
             return False
         state_low = str(getattr(self._live_telem, "state", "") or "").strip().lower()
+        spindle_running = float(getattr(self._live_telem, "rpm", 0.0) or 0.0) >= 10.0
+        if spindle_running:
+            return False
+        if state_low in ("hold", "pause"):
+            return True
         has_active_job = (
             bool(self._live_sd_filename)
             or bool(getattr(self._live_telem, "has_p_field", False))
             or int(getattr(self._live_telem, "played_lines", 0) or 0) > 0
             or float(getattr(self._live_telem, "file_pct", 0.0) or 0.0) > 0.0
-            or float(getattr(self._live_telem, "rpm", 0.0) or 0.0) >= 10.0
         )
         if has_active_job:
             return False
@@ -3606,6 +4198,7 @@ class MonitorService:
         y: Optional[float] = None,
         z: Optional[float] = None,
         feed: Optional[float] = None,
+        target: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Execute remote CNC hold/resume or real-time feed/spindle override command:
@@ -3623,19 +4216,28 @@ class MonitorService:
         act = str(action or "").strip().lower()
         is_feed_ov = act in self._FEED_OVERRIDE_ACTIONS
         is_spindle_ov = act in self._SPINDLE_OVERRIDE_ACTIONS
-        is_motion = act in ("jog", "goto")
+        is_motion = act in ("jog", "goto", "quick_move")
         is_tc_confirm = act in ("confirm_tool_change", "tool_change_confirm")
+        is_light = act in ("light_on", "light_off", "light_toggle")
+        is_sched_pause = act in ("toggle_pause_after_current", "clear_scheduled_pauses")
         if (
             act not in ("hold", "suspend", "resume", "abort", "unlock")
             and not is_feed_ov
             and not is_spindle_ov
             and not is_motion
             and not is_tc_confirm
+            and not is_light
+            and not is_sched_pause
         ):
             raise ValueError(
                 f"Unsupported machine action '{action}'. Expected 'hold', 'suspend', 'resume', 'abort', "
-                "'unlock', 'confirm_tool_change', 'jog', 'goto', or feed/spindle override action."
+                "'unlock', 'confirm_tool_change', 'light_on', 'light_off', 'light_toggle', "
+                "'toggle_pause_after_current', 'clear_scheduled_pauses', "
+                "'jog', 'goto', 'quick_move', or feed/spindle override action."
             )
+
+        if is_sched_pause:
+            return self.set_scheduled_pause(action=act)
 
         if act in ("feed_set", "spindle_set", "speed_set") and (value is None or isinstance(value, bool)):
             raise ValueError(f"Machine action '{act}' requires an integer 'value' (10..300).")
@@ -3680,15 +4282,40 @@ class MonitorService:
                         )
                     self.demo_resume_tool_change()
                     return {"ok": True, "action": "confirm_tool_change", "mode": "demo"}
-                if act in ("jog", "goto"):
-                    if self._demo_state.strip().lower() != "idle" and not self._demo_paused:
-                        raise RuntimeError("Jog / Goto is only allowed while CNC is Idle or Paused")
-                    from .protocol import build_goto_frames, build_jog_frames
+                if is_light:
+                    if act == "light_on":
+                        self._demo_light_on = True
+                    elif act == "light_off":
+                        self._demo_light_on = False
+                    else:
+                        self._demo_light_on = not bool(self._demo_light_on)
+                    self._notify_listeners()
+                    self._notify_evt.set()
+                    return {"ok": True, "action": act, "light_on": self._demo_light_on, "mode": "demo"}
+                if act in ("jog", "goto", "quick_move"):
+                    if self._demo_state.strip().lower() not in ("idle", "hold", "pause") and not self._demo_paused:
+                        raise RuntimeError("Jog / Goto / Quick Move is only allowed while CNC is Idle or Hold/Paused")
+                    from .protocol import (
+                        build_goto_frames,
+                        build_jog_frames,
+                        build_quick_move_frame,
+                        normalize_quick_move_target,
+                    )
                     if act == "jog":
                         build_jog_frames(dx=dx, dy=dy, dz=dz, feed=float(feed or 600.0))
-                    else:
+                        return {"ok": True, "action": act, "mode": "demo"}
+                    if act == "goto":
                         build_goto_frames(x=x, y=y, z=z, feed=float(feed or 1000.0))
-                    return {"ok": True, "action": act, "mode": "demo"}
+                        return {"ok": True, "action": act, "mode": "demo"}
+                    canon_target, gcode = normalize_quick_move_target(target)
+                    build_quick_move_frame(canon_target)
+                    return {
+                        "ok": True,
+                        "action": "quick_move",
+                        "target": canon_target,
+                        "gcode": gcode,
+                        "mode": "demo",
+                    }
                 if is_feed_ov:
                     target_pct = _compute_target(self._demo_feed_override_pct)
                     self.demo_set_override(target_pct)
@@ -3707,38 +4334,73 @@ class MonitorService:
                     sent = self.tcp_client.send_realtime_control("confirm_tool_change")
                     if not sent:
                         raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
-                    self.tcp_client.wake_poll()
+                    self._trigger_action_poll_burst_locked()
                     self._notify_listeners()
                     self._notify_evt.set()
                     return {"ok": True, "action": "confirm_tool_change", "mode": "live"}
+                if is_light:
+                    if act == "light_on":
+                        target_light = True
+                    elif act == "light_off":
+                        target_light = False
+                    else:
+                        # Makera Z1 defaults to lights ON at boot; if state is unknown, toggle OFF first
+                        cur_light = self._live_light_on if self._live_light_on is not None else True
+                        target_light = not bool(cur_light)
+                    applied_light = self.tcp_client.set_light(target_light)
+                    self._live_light_on = bool(applied_light)
+                    self._live_light_diagnose_requested = True
+                    try:
+                        self.tcp_client.request_diagnose()
+                    except Exception:
+                        pass
+                    self._trigger_action_poll_burst_locked()
+                    self._notify_listeners()
+                    self._notify_evt.set()
+                    return {"ok": True, "action": act, "light_on": self._live_light_on, "mode": "live"}
                 if act in ("hold", "suspend", "resume", "abort", "unlock"):
+                    cur_st_low = str(getattr(self._live_telem, "state", "") or "").strip().lower()
                     sent = self.tcp_client.send_realtime_control(act)
                     if not sent:
                         raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
-                    if act == "unlock":
-                        self.tcp_client.wake_poll()
+                    if act == "resume" and cur_st_low == "hold":
+                        # GRBL feed-hold (`!`) reports `<Hold|...>` and clears on `~` (0xA1)
+                        self.tcp_client._send_packet(FRAME_CYCLE_RESUME)
+                    if act in ("resume", "unlock"):
+                        self._triggered_scheduled_pause = None
+                    elif act == "abort":
+                        self._clear_scheduled_pauses_locked(clear_triggered=True)
+                    self._trigger_action_poll_burst_locked()
                     self._notify_listeners()
                     self._notify_evt.set()
                     return {"ok": True, "action": act, "mode": "live"}
-                if act in ("jog", "goto"):
+                if act in ("jog", "goto", "quick_move"):
                     now_jog = time.monotonic()
                     if not self._can_manual_jog_locked(now_jog):
                         raise RuntimeError(
-                            f"Jog / Goto blocked while CNC state is '{self._live_telem.state}' (must be Idle)"
+                            f"Jog / Goto / Quick Move blocked while CNC state is '{self._live_telem.state}' "
+                            "(must be Idle or Hold/Pause with spindle stopped)"
                         )
                     self._last_manual_jog_mono = now_jog
+                    extra_res: Dict[str, Any] = {}
                     if act == "jog":
                         self.tcp_client.send_jog(
                             dx=dx, dy=dy, dz=dz, feed=float(feed if feed is not None else 1500.0)
                         )
-                    else:
+                    elif act == "goto":
                         self.tcp_client.send_goto(
                             x=x, y=y, z=z, feed=float(feed if feed is not None else 1500.0)
                         )
-                    self.tcp_client.wake_poll()
+                    else:
+                        from .protocol import normalize_quick_move_target
+
+                        canon_target, _ = normalize_quick_move_target(target)
+                        gcode = self.tcp_client.send_quick_move(canon_target)
+                        extra_res = {"target": canon_target, "gcode": gcode}
+                    self._trigger_action_poll_burst_locked()
                     self._notify_listeners()
                     self._notify_evt.set()
-                    return {"ok": True, "action": act, "mode": "live"}
+                    return {"ok": True, "action": act, "mode": "live", **extra_res}
                 if is_feed_ov:
                     target_pct = _compute_target(getattr(self._live_telem, "feed_override_pct", 100.0))
                     applied = self.tcp_client.set_feed_override(target_pct)
@@ -3757,6 +4419,7 @@ class MonitorService:
                         else target_pct
                     )
                     self._live_telem.spindle_override_pct = float(applied_pct)
+                self._trigger_action_poll_burst_locked()
                 self._notify_listeners()
                 self._notify_evt.set()
                 return {"ok": True, "action": act, "mode": "live", "value": applied_pct}
@@ -3794,6 +4457,61 @@ class MonitorService:
                 "current_file": current_file,
             }
 
+    @property
+    def soft_limits(self) -> Z1TravelLimits:
+        with self._lock:
+            return self._soft_limits
+
+    def set_soft_limits(self, limits: Z1TravelLimits, *, enabled: Optional[bool] = None) -> None:
+        if not isinstance(limits, Z1TravelLimits):
+            raise TypeError("limits must be a Z1TravelLimits instance")
+        with self._lock:
+            self._soft_limits = limits
+            if enabled is not None:
+                self._enable_soft_limit_check = bool(enabled)
+
+    @staticmethod
+    def _normalize_job_bbox(bbox: Optional[Dict[str, Any]]) -> Optional[Dict[str, Optional[float]]]:
+        if bbox is None:
+            return None
+        if isinstance(bbox, str):
+            raw_str = bbox.strip()
+            if not raw_str:
+                return None
+            try:
+                bbox = json.loads(raw_str)
+            except Exception as exc:
+                raise ValueError(f"Invalid JSON in 'bbox': {exc}") from exc
+        if not isinstance(bbox, dict):
+            raise ValueError("Field 'bbox' must be a JSON object with xmin/xmax/ymin/ymax/zmin/zmax")
+
+        parsed: Dict[str, Optional[float]] = {
+            "xmin": None,
+            "xmax": None,
+            "ymin": None,
+            "ymax": None,
+            "zmin": None,
+            "zmax": None,
+        }
+        for key in parsed:
+            if key in bbox and bbox[key] is not None and str(bbox[key]).strip() != "":
+                val = bbox[key]
+                if isinstance(val, bool):
+                    raise ValueError(f"Invalid boolean for bbox.{key}")
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid float for bbox.{key}: {val!r}") from exc
+                if not math.isfinite(fval):
+                    raise ValueError(f"Non-finite float for bbox.{key}")
+                parsed[key] = fval
+
+        for axis, lo_k, hi_k in (("X", "xmin", "xmax"), ("Y", "ymin", "ymax"), ("Z", "zmin", "zmax")):
+            lo_v, hi_v = parsed[lo_k], parsed[hi_k]
+            if lo_v is not None and hi_v is not None and lo_v > hi_v:
+                raise ValueError(f"Invalid bbox for {axis}: {lo_k} ({lo_v}) > {hi_k} ({hi_v})")
+        return parsed
+
     def _validate_z1_job_args(
         self,
         *,
@@ -3804,7 +4522,8 @@ class MonitorService:
         z_probe_offset_x: float,
         z_probe_offset_y: float,
         auto_blow_power: Optional[int],
-    ) -> Tuple[str, str, bytes, Optional[int]]:
+        bbox: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, str, bytes, Optional[int], Optional[Dict[str, Optional[float]]]]:
         raw_base = os.path.basename(str(filename or "").replace("\\", "/")).strip()
         clean_name, remote_path = normalize_sd_gcode_path(raw_base, default_dir="/sd/gcodes")
         raw_bytes = (
@@ -3831,7 +4550,195 @@ class MonitorService:
             if pwr_int < 0 or pwr_int > 100:
                 raise ValueError(f"auto_blow_power must be between 0 and 100 (got {pwr_int})")
 
-        return clean_name, remote_path, raw_bytes, pwr_int
+        norm_bbox = self._normalize_job_bbox(bbox)
+        return clean_name, remote_path, raw_bytes, pwr_int, norm_bbox
+
+    def _validate_z1_job_soft_limits(
+        self,
+        *,
+        raw_bytes: bytes,
+        auto_z_probe: bool,
+        xmin: float = 0.0,
+        ymin: float = 0.0,
+        z_probe_offset_x: float = 0.0,
+        z_probe_offset_y: float = 0.0,
+        bbox: Optional[Dict[str, Optional[float]]] = None,
+    ) -> None:
+        """
+        Pre-flight 3D soft-limit / travel-envelope validation before starting a Z1 job.
+        Projects work-coordinate G-code bounds (or explicit `bbox`) into machine coordinates
+        using live telemetry `wcs_offset = MPos - WPos` and validates against `self._soft_limits`.
+        Also validates `G53` machine-coordinate moves and (when `auto_z_probe=True`) the XY probe
+        target, and checks `G90`/`G54` modal safety.
+        """
+        with self._lock:
+            if not self._enable_soft_limit_check:
+                return
+            limits = self._soft_limits
+            lt = self._live_telem
+            mpos = list(getattr(lt, "mpos", []) or [])
+            wpos = list(getattr(lt, "wpos", []) or [])
+            has_mpos = bool(getattr(lt, "has_mpos", False))
+            has_wpos = bool(getattr(lt, "has_wpos", False))
+            has_raw = bool(getattr(lt, "raw", ""))
+
+        if len(mpos) < 3 or len(wpos) < 3:
+            return
+        if not all(math.isfinite(float(v)) for v in (*mpos[:3], *wpos[:3])):
+            return
+
+        # Skip only when live telemetry has never reported MPos/WPos yet.
+        has_live_coords = (has_mpos and has_wpos) or has_raw or any(
+            abs(float(v)) > 1e-9 for v in (*mpos[:3], *wpos[:3])
+        )
+        if not has_live_coords:
+            return
+
+        wcs_off = (
+            float(mpos[0]) - float(wpos[0]),
+            float(mpos[1]) - float(wpos[1]),
+            float(mpos[2]) - float(wpos[2]),
+        )
+
+        preflight: GcodePreflightBounds = compute_gcode_preflight_bounds(
+            raw_bytes,
+            initial_wpos=(float(wpos[0]), float(wpos[1]), float(wpos[2])),
+        )
+
+        non_g54_wcs = [c for c in preflight.wcs_codes if c != "G54"]
+        if non_g54_wcs:
+            logger.warning(
+                "Pre-flight soft-limit check: G-code references non-G54 WCS (%s); "
+                "live MPos-WPos offset reflects the currently active WCS.",
+                ", ".join(non_g54_wcs),
+            )
+        if preflight.ends_in_g91:
+            logger.warning(
+                "Pre-flight soft-limit check: G-code leaves controller in incremental G91 mode without restoring G90."
+            )
+
+        work_bounds = preflight.work_bbox_dict()
+        if bbox is not None:
+            for k, v in bbox.items():
+                if v is not None:
+                    work_bounds[k] = float(v)
+
+        violations: List[Dict[str, object]] = []
+        details: List[str] = []
+        eps = SOFT_LIMIT_EPS_MM
+
+        axis_specs = (
+            ("X", 0, "xmin", "xmax", limits.x_min, limits.x_max),
+            ("Y", 1, "ymin", "ymax", limits.y_min, limits.y_max),
+            ("Z", 2, "zmin", "zmax", limits.z_min, limits.z_max),
+        )
+        for axis, idx, lo_k, hi_k, lim_min, lim_max in axis_specs:
+            g_lo = work_bounds.get(lo_k)
+            g_hi = work_bounds.get(hi_k)
+            if g_lo is None and g_hi is None:
+                continue
+            if g_lo is None:
+                g_lo = g_hi
+            if g_hi is None:
+                g_hi = g_lo
+            assert g_lo is not None and g_hi is not None
+            m_lo = wcs_off[idx] + float(g_lo)
+            m_hi = wcs_off[idx] + float(g_hi)
+            over_low = max(0.0, lim_min - m_lo) if m_lo < (lim_min - eps) else 0.0
+            over_high = max(0.0, m_hi - lim_max) if m_hi > (lim_max + eps) else 0.0
+            if over_low > 0.0 or over_high > 0.0:
+                violations.append(
+                    {
+                        "axis": axis,
+                        "gcode_min": round(float(g_lo), 4),
+                        "gcode_max": round(float(g_hi), 4),
+                        "wcs_offset": round(wcs_off[idx], 4),
+                        "machine_min": round(m_lo, 4),
+                        "machine_max": round(m_hi, 4),
+                        "limit_min": round(lim_min, 4),
+                        "limit_max": round(lim_max, 4),
+                        "exceeded_low_mm": round(over_low, 4),
+                        "exceeded_high_mm": round(over_high, 4),
+                    }
+                )
+                over_parts = []
+                if over_low > 0.0:
+                    over_parts.append(f"-{over_low:.3f} mm below min")
+                if over_high > 0.0:
+                    over_parts.append(f"+{over_high:.3f} mm above max")
+                details.append(
+                    f"{axis} projected machine range [{m_lo:.3f}, {m_hi:.3f}] mm "
+                    f"exceeds travel limits [{lim_min:.3f}, {lim_max:.3f}] mm ({', '.join(over_parts)})"
+                )
+
+        # Also validate any direct G53 machine-coordinate moves in the file.
+        for axis, g53_lo, g53_hi, lim_min, lim_max in (
+            ("X", preflight.g53_xmin, preflight.g53_xmax, limits.x_min, limits.x_max),
+            ("Y", preflight.g53_ymin, preflight.g53_ymax, limits.y_min, limits.y_max),
+            ("Z", preflight.g53_zmin, preflight.g53_zmax, limits.z_min, limits.z_max),
+        ):
+            if g53_lo is None and g53_hi is None:
+                continue
+            m_lo = float(g53_lo if g53_lo is not None else g53_hi)
+            m_hi = float(g53_hi if g53_hi is not None else g53_lo)
+            over_low = max(0.0, lim_min - m_lo) if m_lo < (lim_min - eps) else 0.0
+            over_high = max(0.0, m_hi - lim_max) if m_hi > (lim_max + eps) else 0.0
+            if over_low > 0.0 or over_high > 0.0:
+                violations.append(
+                    {
+                        "axis": f"{axis} (G53)",
+                        "machine_min": round(m_lo, 4),
+                        "machine_max": round(m_hi, 4),
+                        "limit_min": round(lim_min, 4),
+                        "limit_max": round(lim_max, 4),
+                        "exceeded_low_mm": round(over_low, 4),
+                        "exceeded_high_mm": round(over_high, 4),
+                    }
+                )
+                details.append(
+                    f"{axis} (G53) machine move [{m_lo:.3f}, {m_hi:.3f}] mm "
+                    f"exceeds travel limits [{lim_min:.3f}, {lim_max:.3f}] mm"
+                )
+
+        # When auto_z_probe=True, also check the XY probe point (xmin + ox, ymin + oy).
+        if auto_z_probe:
+            probe_x = float(xmin) + float(z_probe_offset_x)
+            probe_y = float(ymin) + float(z_probe_offset_y)
+            for axis, idx, p_work, lim_min, lim_max in (
+                ("X", 0, probe_x, limits.x_min, limits.x_max),
+                ("Y", 1, probe_y, limits.y_min, limits.y_max),
+            ):
+                p_mach = wcs_off[idx] + p_work
+                over_low = max(0.0, lim_min - p_mach) if p_mach < (lim_min - eps) else 0.0
+                over_high = max(0.0, p_mach - lim_max) if p_mach > (lim_max + eps) else 0.0
+                if over_low > 0.0 or over_high > 0.0:
+                    violations.append(
+                        {
+                            "axis": f"{axis} (probe)",
+                            "work_pos": round(p_work, 4),
+                            "wcs_offset": round(wcs_off[idx], 4),
+                            "machine_min": round(p_mach, 4),
+                            "machine_max": round(p_mach, 4),
+                            "limit_min": round(lim_min, 4),
+                            "limit_max": round(lim_max, 4),
+                            "exceeded_low_mm": round(over_low, 4),
+                            "exceeded_high_mm": round(over_high, 4),
+                        }
+                    )
+                    details.append(
+                        f"{axis} Z-probe target {p_mach:.3f} mm "
+                        f"exceeds travel limits [{lim_min:.3f}, {lim_max:.3f}] mm"
+                    )
+
+        if violations:
+            axes_str = ", ".join(str(v["axis"]) for v in violations)
+            msg = (
+                f"Pre-flight soft-limit check failed (auto_z_probe={bool(auto_z_probe)}): "
+                f"job exceeds Makera Z1 travel envelope on {axes_str} — "
+                + "; ".join(details)
+                + ". Re-zero WCS (G54) or adjust stock/toolpath bounds before starting."
+            )
+            raise Z1SoftLimitError(msg, violations=violations)
 
     def _require_z1_connected_idle(self) -> None:
         with self._lock:
@@ -3859,6 +4766,7 @@ class MonitorService:
         start: bool,
         job_id: str,
         cancel_event: threading.Event,
+        bbox: Optional[Dict[str, Optional[float]]] = None,
         on_task_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         total_bytes = len(raw_bytes)
@@ -3996,6 +4904,15 @@ class MonitorService:
                     force_notify=True,
                 )
                 self._require_z1_connected_idle()
+                self._validate_z1_job_soft_limits(
+                    raw_bytes=raw_bytes,
+                    auto_z_probe=bool(auto_z_probe),
+                    xmin=float(xmin),
+                    ymin=float(ymin),
+                    z_probe_offset_x=float(z_probe_offset_x),
+                    z_probe_offset_y=float(z_probe_offset_y),
+                    bbox=bbox,
+                )
                 self.tcp_client.start_sd_job(
                     remote_path,
                     auto_blow=bool(auto_blow),
@@ -4059,6 +4976,7 @@ class MonitorService:
         auto_blow: bool = True,
         auto_blow_power: Optional[int] = None,
         start: bool = True,
+        bbox: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Synchronously upload an unmodified `.nc` job to Makera Z1 `/sd/gcodes/<filename>`
@@ -4066,9 +4984,10 @@ class MonitorService:
           1. `M331.1` / `M331.1 S<power>` / `M332.1` (Auto-Blow)
           2. `buffer M495 X<xmin>Y<ymin>O<ox>F<oy>` (optional Auto Z-Probe)
           3. `play /sd/gcodes/<filename>`
-        Guards that Z1 is connected, strictly `Idle`, and no other upload is active.
+        Guards that Z1 is connected, strictly `Idle`, within soft-limit travel bounds
+        when `start=True`, and no other upload is active.
         """
-        clean_name, remote_path, raw_bytes, pwr_int = self._validate_z1_job_args(
+        clean_name, remote_path, raw_bytes, pwr_int, norm_bbox = self._validate_z1_job_args(
             filename=filename,
             content=content,
             xmin=xmin,
@@ -4076,8 +4995,19 @@ class MonitorService:
             z_probe_offset_x=z_probe_offset_x,
             z_probe_offset_y=z_probe_offset_y,
             auto_blow_power=auto_blow_power,
+            bbox=bbox,
         )
         self._require_z1_connected_idle()
+        if start:
+            self._validate_z1_job_soft_limits(
+                raw_bytes=raw_bytes,
+                auto_z_probe=bool(auto_z_probe),
+                xmin=xmin,
+                ymin=ymin,
+                z_probe_offset_x=z_probe_offset_x,
+                z_probe_offset_y=z_probe_offset_y,
+                bbox=norm_bbox,
+            )
 
         if not self._z1_job_submit_lock.acquire(blocking=False):
             raise Z1TransferRejectedError("Another job upload is already in progress on Makera Z1")
@@ -4102,6 +5032,7 @@ class MonitorService:
                 start=start,
                 job_id=job_id,
                 cancel_event=cancel_evt,
+                bbox=norm_bbox,
             )
         finally:
             self._z1_job_submit_lock.release()
@@ -4119,13 +5050,14 @@ class MonitorService:
         auto_blow: bool = True,
         auto_blow_power: Optional[int] = None,
         start: bool = True,
+        bbox: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Start an asynchronous Makera Z1 job upload (+ optional start) in a background thread.
         Returns immediately with a `job_id` for polling via `get_z1_job_task(job_id)` and
         cancellation via `cancel_z1_job_task(job_id)`.
         """
-        clean_name, remote_path, raw_bytes, pwr_int = self._validate_z1_job_args(
+        clean_name, remote_path, raw_bytes, pwr_int, norm_bbox = self._validate_z1_job_args(
             filename=filename,
             content=content,
             xmin=xmin,
@@ -4133,8 +5065,19 @@ class MonitorService:
             z_probe_offset_x=z_probe_offset_x,
             z_probe_offset_y=z_probe_offset_y,
             auto_blow_power=auto_blow_power,
+            bbox=bbox,
         )
         self._require_z1_connected_idle()
+        if start:
+            self._validate_z1_job_soft_limits(
+                raw_bytes=raw_bytes,
+                auto_z_probe=bool(auto_z_probe),
+                xmin=xmin,
+                ymin=ymin,
+                z_probe_offset_x=z_probe_offset_x,
+                z_probe_offset_y=z_probe_offset_y,
+                bbox=norm_bbox,
+            )
 
         if not self._z1_job_submit_lock.acquire(blocking=False):
             raise Z1TransferRejectedError("Another job upload is already in progress on Makera Z1")
@@ -4209,6 +5152,7 @@ class MonitorService:
                     start=start,
                     job_id=job_id,
                     cancel_event=cancel_evt,
+                    bbox=norm_bbox,
                     on_task_update=_update_task,
                 )
                 with self._lock:
@@ -4245,6 +5189,23 @@ class MonitorService:
                                 "cancelable": False,
                                 "error": str(exc) or "Upload cancelled",
                                 "status_code": 499,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Z1SoftLimitError as exc:
+                with self._lock:
+                    task = self._z1_job_tasks.get(job_id)
+                    if task is not None:
+                        task.update(
+                            {
+                                "ok": False,
+                                "status": "failed",
+                                "stage": "failed",
+                                "cancelable": False,
+                                "error": str(exc) or "Pre-flight soft-limit check failed",
+                                "status_code": 400,
+                                "soft_limit_exceeded": True,
+                                "violations": list(exc.violations),
                                 "updated_at": time.time(),
                             }
                         )
@@ -4405,6 +5366,7 @@ class MonitorService:
                 self._demo_pending_swap_seg = None
                 self._demo_paused = False
                 self._demo_state = "Run"
+                self._triggered_scheduled_pause = None
                 self._demo_last_tick_mono = time.monotonic()
         self._notify_listeners()
 
@@ -4468,6 +5430,7 @@ class MonitorService:
                 self._demo_pending_swap_seg = None
                 self._demo_paused = False
                 self._demo_state = "Idle"
+                self._clear_scheduled_pauses_locked(clear_triggered=True)
                 self._demo_last_tick_mono = time.monotonic()
                 if self._staged_bridge_jobs:
                     self._promote_staged_bridge_jobs_locked()
@@ -4497,6 +5460,13 @@ class MonitorService:
             self._demo_active_tool = cur_tool
             self._demo_target_tool = None
             self._demo_pending_swap_seg = None
+            self._triggered_scheduled_pause = None
+            for old_idx in [
+                i
+                for i in self._scheduled_pause_segments
+                if i < 0 or i >= len(tl.segments) - 1 or int(tl.segments[i].end_line) <= line
+            ]:
+                self._scheduled_pause_segments.discard(old_idx)
             self._demo_state = "Pause" if self._demo_paused else "Run"
             self._demo_last_tick_mono = time.monotonic()
             self._reset_monotonic_elapsed_locked(
@@ -4526,20 +5496,57 @@ class MonitorService:
         sim_dt = dt_wall * self._demo_speed_mult
         next_t_base = self._demo_t_base + sim_dt * ov_factor
 
-        # Check if we hit an un-completed tool change boundary
+        # Find earliest boundary reached in this tick: un-completed tool change OR armed scheduled pause
+        cur_job_key = self._norm_key(entry.filename)
+        next_tc_hit: Optional[Tuple[float, int, TimelineSegment]] = None
         for seg in tl.segments:
             if seg.requires_tool_change and seg.index not in self._demo_completed_swaps:
                 tc_ln = min(tl.total_lines, max(1, seg.tool_change_line or seg.start_line))
                 tc_t = float(tl.t_cum[tc_ln])
                 if tc_ln >= self._demo_line and next_t_base >= tc_t - 1e-6:
-                    used_base = max(0.0, tc_t - self._demo_t_base)
-                    self._demo_elapsed_sec += used_base / ov_factor
-                    self._demo_t_base = tc_t
-                    self._demo_line = tc_ln
-                    self._demo_state = "Tool"
-                    self._demo_target_tool = seg.tool_number
-                    self._demo_pending_swap_seg = seg.index
-                    return
+                    next_tc_hit = (tc_t, tc_ln, seg)
+                    break
+
+        next_sp_hit: Optional[Tuple[float, int, TimelineSegment]] = None
+        if self._scheduled_pause_segments and self._scheduled_pause_job_key == cur_job_key:
+            for idx in sorted(self._scheduled_pause_segments):
+                if 0 <= idx < len(tl.segments) - 1:
+                    seg = tl.segments[idx]
+                    sp_ln = min(tl.total_lines, max(1, int(seg.end_line)))
+                    sp_t = float(tl.t_cum[sp_ln])
+                    if sp_ln >= self._demo_line and next_t_base >= sp_t - 1e-6:
+                        next_sp_hit = (sp_t, sp_ln, seg)
+                        break
+
+        if next_sp_hit is not None and (next_tc_hit is None or next_sp_hit[0] <= next_tc_hit[0] + 1e-6):
+            sp_t, sp_ln, seg = next_sp_hit
+            used_base = max(0.0, sp_t - self._demo_t_base)
+            self._demo_elapsed_sec += used_base / ov_factor
+            self._demo_t_base = sp_t
+            self._demo_line = sp_ln
+            for old_idx in [i for i in self._scheduled_pause_segments if i <= seg.index]:
+                self._scheduled_pause_segments.discard(old_idx)
+            self._triggered_scheduled_pause = {
+                "segment_index": int(seg.index),
+                "segment_name": str(seg.name or f"Op {seg.index + 1}"),
+                "job_key": cur_job_key,
+                "triggered_mono": now_mono,
+                "observed_hold": True,
+            }
+            self._demo_paused = True
+            self._demo_state = "Hold"
+            return
+
+        if next_tc_hit is not None:
+            tc_t, tc_ln, seg = next_tc_hit
+            used_base = max(0.0, tc_t - self._demo_t_base)
+            self._demo_elapsed_sec += used_base / ov_factor
+            self._demo_t_base = tc_t
+            self._demo_line = tc_ln
+            self._demo_state = "Tool"
+            self._demo_target_tool = seg.tool_number
+            self._demo_pending_swap_seg = seg.index
+            return
 
         if next_t_base >= base_tot:
             used_base = max(0.0, base_tot - self._demo_t_base)
@@ -4549,6 +5556,7 @@ class MonitorService:
             if tl.segments and tl.segments[-1].tool_number is not None:
                 self._demo_active_tool = tl.segments[-1].tool_number
             self._demo_state = "Idle"
+            self._clear_scheduled_pauses_locked(clear_triggered=True)
             if self._staged_bridge_jobs:
                 self._promote_staged_bridge_jobs_locked()
             return
@@ -4656,6 +5664,7 @@ class MonitorService:
                     sd_filename=demo_sd_name,
                     est_sec_reported=round(tl.base_total_sec, 1) if tl is not None else None,
                     model_id=3,
+                    light_on=bool(self._demo_light_on),
                 )
             elif self._live_mode:
                 conn_mode = "live"
@@ -4705,6 +5714,7 @@ class MonitorService:
                     est_sec_reported=self._live_est_sec,
                     model_id=lt.model_id,
                     blowing_mode=bool(getattr(lt, "blowing_mode", False)),
+                    light_on=self._live_light_on,
                 )
             else:
                 conn_mode = "disconnected"
@@ -4769,6 +5779,54 @@ class MonitorService:
                 next_tc = eval_res.next_tool_change
                 segments_out: List[SegmentProgress] = eval_res.segments
                 tools_out: List[ToolStageProgress] = eval_res.tools
+
+                cur_job_key = self._norm_key(entry.filename)
+                active_armed = (
+                    self._scheduled_pause_segments
+                    if self._scheduled_pause_job_key == cur_job_key
+                    else set()
+                )
+                for seg_item in segments_out:
+                    elig = self._is_segment_pause_eligible(segments_out, seg_item.index)
+                    seg_item.pause_after_eligible = elig
+                    seg_item.pause_after = bool(elig and seg_item.index in active_armed)
+
+                armed_indices = [s.index for s in segments_out if s.pause_after]
+                cur_seg_idx = job_model.current_segment_index
+                cur_seg_obj = (
+                    segments_out[cur_seg_idx]
+                    if 0 <= cur_seg_idx < len(segments_out)
+                    else None
+                )
+                next_sp_seg = next((s for s in segments_out if s.pause_after), None)
+                next_sp_eta: Optional[float] = None
+                next_op_after_sp: Optional[str] = None
+                if next_sp_seg is not None:
+                    eta_sum = sum(
+                        max(0.0, float(s.scaled_remaining_sec))
+                        for s in segments_out[: next_sp_seg.index + 1]
+                        if (s.status or "upcoming") != "completed"
+                    )
+                    next_sp_eta = round(eta_sum, 1)
+                    if next_sp_seg.index + 1 < len(segments_out):
+                        next_op_after_sp = segments_out[next_sp_seg.index + 1].name or None
+
+                trig = self._triggered_scheduled_pause
+                trig_active = bool(trig is not None and trig.get("job_key") == cur_job_key)
+                scheduled_pause_model = ScheduledPauseInfo(
+                    armed_segments=armed_indices,
+                    has_upcoming=next_sp_seg is not None,
+                    current_op_armed=bool(cur_seg_obj.pause_after) if cur_seg_obj is not None else False,
+                    current_op_eligible=bool(cur_seg_obj.pause_after_eligible) if cur_seg_obj is not None else False,
+                    next_segment_index=next_sp_seg.index if next_sp_seg is not None else None,
+                    next_segment_name=(next_sp_seg.name or None) if next_sp_seg is not None else None,
+                    next_op_after_pause=next_op_after_sp,
+                    at_line=next_sp_seg.end_line if next_sp_seg is not None else None,
+                    eta_sec=next_sp_eta,
+                    triggered_now=trig_active,
+                    triggered_segment_index=int(trig["segment_index"]) if trig_active and trig is not None else None,
+                    triggered_segment_name=str(trig["segment_name"]) if trig_active and trig is not None else None,
+                )
             else:
                 # Fallback telemetry-only mode when live Z1 plays an SD file not yet downloaded locally
                 st_low = (mach_model.state or "").lower()
@@ -4827,6 +5885,7 @@ class MonitorService:
                     next_tc = NextToolChange()
                 segments_out = []
                 tools_out = []
+                scheduled_pause_model = ScheduledPauseInfo()
 
             reg_jobs = self._list_job_models_locked()
             demo_model = DemoStatus(
@@ -4838,6 +5897,7 @@ class MonitorService:
             )
             sd_transfer_model = SdTransferProgress.from_dict(self._sd_transfer_progress.to_dict())
             jog_ok_flag = self._can_manual_jog_locked()
+            companion_clients_out = self._list_companion_clients_locked()
 
         resolved_base = (base_url or "http://127.0.0.1:8421").rstrip("/")
         lan_links = CompanionLinks.from_base_url(resolved_base)
@@ -4852,19 +5912,24 @@ class MonitorService:
             registered_jobs=reg_jobs,
             demo=demo_model,
             next_tool_change=next_tc,
+            scheduled_pause=scheduled_pause_model,
             segments=segments_out,
             tools=tools_out,
             lan_urls=lan_links,
             companion=companion_links,
             sd_transfer=sd_transfer_model,
             jog_ok=jog_ok_flag,
+            expected_firmware_version=EXPECTED_FIRMWARE_VERSION,
+            companion_clients=companion_clients_out,
         )
 
     def get_status(self, base_url: Optional[str] = None) -> Dict[str, Any]:
         return self.get_status_model(base_url=base_url).to_dict()
 
-    def get_compact_summary(self) -> Dict[str, Any]:
+    def get_compact_summary(self, device: Optional[str] = None) -> Dict[str, Any]:
         """Ultra-compact (<1.2 KB) JSON telemetry summary for ESP32 / Xteink X4 Pro firmware."""
+        from .firmware_version import get_expected_firmware_version
+
         st = self.get_status_model()
         conn = st.connection
         mach = st.machine
@@ -4890,15 +5955,19 @@ class MonitorService:
         ops_compact: List[Dict[str, Any]] = []
         for idx, s in enumerate(vis_segs):
             st_seg = s.status or "upcoming"
-            ops_compact.append(
-                {
-                    "t": s.tool_number if s.tool_number is not None else (idx + 1),
-                    "name": (s.name or f"Op {idx + 1}")[:24],
-                    "eta": int(round(s.scaled_remaining_sec)),
-                    "done": st_seg == "completed",
-                    "active": st_seg in ("active", "waiting_tool"),
-                }
-            )
+            op_item: Dict[str, Any] = {
+                "i": int(s.index),
+                "t": s.tool_number if s.tool_number is not None else (idx + 1),
+                "name": (s.name or f"Op {idx + 1}")[:24],
+                "eta": int(round(s.scaled_remaining_sec)),
+                "done": st_seg == "completed",
+                "active": st_seg in ("active", "waiting_tool"),
+            }
+            if s.pause_after:
+                op_item["pa"] = True
+            if s.pause_after_eligible:
+                op_item["pe"] = True
+            ops_compact.append(op_item)
 
         max_tools = 6
         if len(tools_list) <= max_tools:
@@ -4932,11 +6001,21 @@ class MonitorService:
         with self._lock:
             jog_ok_flag = self._can_manual_jog_locked()
 
+        dev_low = str(device or "").strip().lower()
+        fallback_fw = EXPECTED_FIRMWARE_VERSIONS.get(dev_low, EXPECTED_FIRMWARE_VERSION)
+        expected_fw = (
+            get_expected_firmware_version(dev_low, fallback=fallback_fw)
+            if dev_low
+            else EXPECTED_FIRMWARE_VERSION
+        )
+        sp = st.scheduled_pause
         summary: Dict[str, Any] = {
             "m": is_conn,
             "st": state_str,
             "jog_ok": jog_ok_flag,
+            "fw": expected_fw,
             "auto_blow": bool(mach.blowing_mode),
+            "light_on": mach.light_on,
             "t": max(0, mach.active_tool),
             "tt": job.tool_count,
             "t_name": (job.active_tool_name or "")[:34],
@@ -4963,6 +6042,24 @@ class MonitorService:
             "tools": tools_compact,
             "ops": ops_compact,
         }
+        # Omit false/inactive scheduled-pause keys to preserve strict <1200 B ESP32 SRAM budget
+        if sp.has_upcoming:
+            summary["sp_has"] = True
+            summary["sp_eta"] = max(0, int(round(sp.eta_sec))) if sp.eta_sec is not None else 0
+            if sp.next_segment_index is not None:
+                summary["sp_seg"] = int(sp.next_segment_index)
+        if sp.current_op_armed:
+            summary["sp_cur"] = True
+        if sp.current_op_eligible:
+            summary["sp_cur_ok"] = True
+        if sp.triggered_now:
+            summary["sp_wait"] = True
+            if sp.triggered_segment_index is not None:
+                summary["sp_seg"] = int(sp.triggered_segment_index)
+        if sp.has_upcoming or sp.triggered_now:
+            sp_label = sp.triggered_segment_name if sp.triggered_now else sp.next_segment_name
+            if sp_label:
+                summary["sp_op"] = str(sp_label)[:24]
         if st.sd_transfer.active:
             xfer = st.sd_transfer
             summary["xfer_dir"] = "ul" if xfer.direction == "upload" else "dl"
@@ -4972,13 +6069,15 @@ class MonitorService:
             summary["xfer_done"] = int(xfer.bytes_downloaded)
             summary["xfer_tot"] = int(xfer.bytes_total)
 
-        # Guarantee compact payload stays strictly under 1200 bytes for ESP32 SRAM buffers
-        while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["ops"]) > 4:
+        # Guarantee compact payload stays strictly under 1200 bytes (even with spaced JSON) for ESP32 SRAM buffers
+        while len(json.dumps(summary).encode("utf-8")) >= 1180 and len(summary["ops"]) > 4:
             summary["ops"].pop()
-        while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["tools"]) > 3:
+        while len(json.dumps(summary).encode("utf-8")) >= 1180 and len(summary["tools"]) > 3:
             summary["tools"].pop()
-        while len(json.dumps(summary, separators=(",", ":"))) >= 1160 and len(summary["ops"]) > 2:
+        while len(json.dumps(summary).encode("utf-8")) >= 1180 and len(summary["ops"]) > 2:
             summary["ops"].pop()
+        if len(json.dumps(summary).encode("utf-8")) >= 1180 and "sp_op" in summary:
+            summary.pop("sp_op", None)
         return summary
 
 

@@ -30,6 +30,7 @@
 
 #include "config_store.h"
 #include "epd_ssd1677.h"
+#include "fw_version_gen.h"
 #include "input_xteink.h"
 #include "ota_switch.h"
 #include "web_config.h"
@@ -53,12 +54,27 @@ static int g_webCfgCursor = 1;
 static uint32_t g_webCfgLastRedrawMs = 0;
 
 static constexpr uint8_t kNumViews = static_cast<uint8_t>(z1_layout::kTabCount);
+static constexpr const char* kFirmwareVersion = Z1_FW_VERSION;
 
 enum class ModalMode : uint8_t {
   None = 0,
   Actions = 1,
   ConfirmMachine = 2,
   HeaderDropdown = 3,
+  QuickMove = 4,
+};
+
+struct XteinkQuickMovePreset {
+  const char* target;
+  const char* label;
+  const char* sublabel;
+};
+
+static constexpr XteinkQuickMovePreset kXteinkQuickMovePresets[4] = {
+    {"clearance",   "CLEARANCE",   "PARK"},
+    {"work_origin", "WORK ORIGIN", "X0 Y0"},
+    {"anchor1",     "ANCHOR 1",    "FIXTURE 1"},
+    {"anchor2",     "ANCHOR 2",    "FIXTURE 2"},
 };
 
 struct SummaryScheduleItem {
@@ -71,6 +87,12 @@ struct SummaryScheduleItem {
 struct CncTelemetry {
   bool serverOnline = false;
   bool machineConnected = false;
+  bool jobActive = false;
+  bool sdTransfer = false;
+  bool jogOk = false;
+  char jogReason[24] = "OFFLINE";
+  bool fwMismatch = false;
+  char expectedFw[16] = "";
   char state[24] = "Disconnected";
   int toolNum = 0;
   int totalTools = 0;
@@ -89,6 +111,11 @@ struct CncTelemetry {
   int tcToolNum = 0;
   char tcName[64] = "";
   int tcLeftCount = 0;
+  bool spHas = false;
+  int spEtaSec = 0;
+  bool spWait = false;
+  bool spCur = false;
+  bool spCurOk = false;
   float wposX = 0.0f;
   float wposY = 0.0f;
   float wposZ = 0.0f;
@@ -99,18 +126,52 @@ struct CncTelemetry {
   SummaryScheduleItem tools[10] = {};
 };
 
+static constexpr uint32_t kRtcWakeMagic = 0x5A315254UL;  // "Z1RT"
+
+struct RtcTimedWakeState {
+  uint32_t magic;
+  uint32_t sleptSec;
+  uint32_t netPollDueInSec;
+  uint32_t syncAgeSec;
+  uint32_t idleElapsedSec;
+  uint8_t idleBackoffStep;
+  uint8_t consecNetFails;
+  uint8_t jobActive;
+  uint8_t machineConnected;
+  uint8_t tcHas;
+  uint8_t tcWait;
+  uint8_t sdTransfer;
+  uint8_t viewIndex;
+  int32_t remainSec;
+  int32_t tcEtaSec;
+  int32_t elapsedSec;
+  char state[24];
+  char jobName[56];
+};
+RTC_DATA_ATTR static RtcTimedWakeState g_rtcWake{};
+
 static CncTelemetry g_tel;
 static ModalMode g_modal = ModalMode::None;
 static int g_modalCursor = 0;
 static char g_pendingAction[12] = "hold";  // "hold" or "resume"
 static char g_statusToast[64] = "";
 static uint32_t g_statusToastUntilMs = 0;
+static bool g_fwMismatchToasted = false;
 
 static int g_selectedOp = -1;
 static uint32_t g_lastPollMs = 0;
+static uint32_t g_lastLocalRefreshMs = 0;
+static uint8_t g_postActionRefreshesLeft = 0;
+static uint32_t g_postActionNextRefreshMs = 0;
+static uint32_t g_lastTelemetrySyncMs = 0;
+static uint32_t g_syncTimeOffsetSec = 0;
+static uint32_t g_idleElapsedBaseSec = 0;
+static uint8_t g_idleBackoffStep = 0;
 static uint32_t g_fastRefreshCount = 0;
 static bool g_forceNextCleanRefresh = true;
 static bool g_forceNextFullRefresh = true;
+static bool g_sdCacheDirty = false;
+static bool g_powerHoldAbortedNet = false;
 
 // Connection & offline preservation tracking
 static bool g_hasEverConnected = false;
@@ -136,17 +197,45 @@ static bool g_abortArmed = false;
 static uint32_t g_abortArmedUntilMs = 0;
 static constexpr uint32_t kAbortArmWindowMs = 4000UL;
 
-// Presets for the Header Quick-Settings Dropdown & Camera Tab Auto-Refresh
-static constexpr uint32_t kPollRatePresetsMs[6] = {5000, 15000, 30000, 60000, 120000, 300000};
-static constexpr uint16_t kLightTimeoutPresetsSec[5] = {30, 60, 120, 300, 0};
-static constexpr uint16_t kSleepTimeoutPresetsMin[5] = {5, 15, 30, 60, 0};
+// Presets for Fixed Poll, Dynamic Poll Fractions, Local Screen Refresh, and Power Timeouts
+static constexpr size_t kNumPollPresets = 10;
+static constexpr uint32_t kPollRatePresetsMs[kNumPollPresets] = {
+    10000,     // 10s
+    30000,     // 30s (default)
+    60000,     // 1m
+    300000,    // 5m
+    600000,    // 10m
+    1800000,   // 30m
+    3600000,   // 1h
+    7200000,   // 2h
+    14400000,  // 4h
+    28800000,  // 8h
+};
+static constexpr size_t kNumDynDivPresets = 5;
+static constexpr uint8_t kPollDynDivPresets[kNumDynDivPresets] = {2, 3, 4, 5, 10};
+static constexpr size_t kNumScreenRefreshPresets = 7;
+static constexpr uint16_t kScreenRefreshPresetsSec[kNumScreenRefreshPresets] = {
+    0, 10, 30, 60, 300, 600, 1800};
+static constexpr size_t kNumLightTimeoutPresets = 5;
+static constexpr uint16_t kLightTimeoutPresetsSec[kNumLightTimeoutPresets] = {
+    30, 60, 120, 300, 0};
+static constexpr size_t kNumSleepTimeoutPresets = 7;
+static constexpr uint16_t kSleepTimeoutPresetsMin[kNumSleepTimeoutPresets] = {
+    5, 15, 30, 60, 120, 240, 0};
 static constexpr uint16_t kCamPollPresetsSec[5] = {0, 30, 60, 120, 300};
+static constexpr size_t kNumIdleBackoffSteps = 6;
+static constexpr uint32_t kIdleBackoffMs[kNumIdleBackoffSteps] = {
+    30000, 60000, 120000, 300000, 600000, 1800000};
 
 // Temporarily disables Wi-Fi modem light-sleep during HTTP transfers so DTIM
 // wake stalls never trip TCP read timeouts on 48 KB eink.bin frames.
 struct WifiActiveGuard {
   WifiActiveGuard() { WiFi.setSleep(false); }
-  ~WifiActiveGuard() { WiFi.setSleep(true); }
+  ~WifiActiveGuard() {
+    if (WiFi.getMode() != WIFI_OFF) {
+      WiFi.setSleep(true);
+    }
+  }
 };
 
 // ── Formatting & Sanitization Helpers ────────────────────────────────────────
@@ -164,12 +253,155 @@ void formatDuration(int sec, char* out, size_t outSize, bool forceHours = false)
 
 void formatPollInterval(uint32_t pollMs, char* out, size_t outSize) {
   if (!out || outSize == 0) return;
-  const uint32_t sec = std::max<uint32_t>(5, (pollMs + 500) / 1000);
-  if (sec >= 120 && (sec % 60) == 0) {
+  const uint32_t sec = std::max<uint32_t>(config_store::kMinPollSec, (pollMs + 500UL) / 1000UL);
+  if (sec >= 3600 && (sec % 3600) == 0) {
+    std::snprintf(out, outSize, "%uh", static_cast<unsigned>(sec / 3600));
+  } else if (sec >= 60 && (sec % 60) == 0) {
     std::snprintf(out, outSize, "%um", static_cast<unsigned>(sec / 60));
   } else {
     std::snprintf(out, outSize, "%us", static_cast<unsigned>(sec));
   }
+}
+
+void formatDynDiv(uint8_t div, char* out, size_t outSize) {
+  if (!out || outSize == 0) return;
+  const uint8_t d = config_store::detail::clampPollDynDiv(div);
+  std::snprintf(out, outSize, "1/%u (%u%%)", static_cast<unsigned>(d),
+                static_cast<unsigned>(100U / d));
+}
+
+void formatScreenRefresh(uint16_t sec, char* out, size_t outSize) {
+  if (!out || outSize == 0) return;
+  if (sec == 0) {
+    std::snprintf(out, outSize, "OFF");
+  } else if (sec >= 60 && (sec % 60) == 0) {
+    std::snprintf(out, outSize, "%um", static_cast<unsigned>(sec / 60));
+  } else {
+    std::snprintf(out, outSize, "%us", static_cast<unsigned>(sec));
+  }
+}
+
+void formatActivePollSummary(char* out, size_t outSize) {
+  if (!out || outSize == 0) return;
+  if (g_prefs.pollDynamic) {
+    std::snprintf(out, outSize, "DYN 1/%u",
+                  static_cast<unsigned>(config_store::detail::clampPollDynDiv(g_prefs.pollDynDiv)));
+  } else {
+    formatPollInterval(g_prefs.pollMs, out, outSize);
+  }
+}
+
+uint32_t elapsedSinceSyncSec() {
+  const uint32_t awakeSec =
+      (g_lastTelemetrySyncMs != 0) ? ((millis() - g_lastTelemetrySyncMs) / 1000UL) : 0UL;
+  return g_syncTimeOffsetSec + awakeSec;
+}
+
+bool isActivelyCountingDown() {
+  return g_tel.machineConnected && strcasecmp(g_tel.state, "Run") == 0 && !g_tel.tcWait &&
+         g_tel.remainSec > 0;
+}
+
+int32_t projectedRemainSec() {
+  if (g_tel.remainSec <= 0) return 0;
+  // While running (or if server went offline mid-run), project remaining time forward
+  if (strcasecmp(g_tel.state, "Run") == 0) {
+    const uint32_t elap = elapsedSinceSyncSec();
+    return (elap >= static_cast<uint32_t>(g_tel.remainSec))
+               ? 0
+               : static_cast<int32_t>(g_tel.remainSec - static_cast<int32_t>(elap));
+  }
+  // If paused/holding mid-job, remaining time is still in the future
+  if (g_tel.jobActive && !g_tel.tcWait) return g_tel.remainSec;
+  if (g_tel.tcWait && g_tel.remainSec > 0) return g_tel.remainSec;
+  return 0;
+}
+
+int32_t projectedTcEtaSec() {
+  if (!g_tel.tcHas || g_tel.tcEtaSec <= 0) return 0;
+  if (strcasecmp(g_tel.state, "Run") == 0) {
+    const uint32_t elap = elapsedSinceSyncSec();
+    return (elap >= static_cast<uint32_t>(g_tel.tcEtaSec))
+               ? 0
+               : static_cast<int32_t>(g_tel.tcEtaSec - static_cast<int32_t>(elap));
+  }
+  return g_tel.tcEtaSec;
+}
+
+int32_t projectedSpEtaSec() {
+  if (!g_tel.spHas || g_tel.spEtaSec <= 0) return 0;
+  if (strcasecmp(g_tel.state, "Run") == 0) {
+    const uint32_t elap = elapsedSinceSyncSec();
+    return (elap >= static_cast<uint32_t>(g_tel.spEtaSec))
+               ? 0
+               : static_cast<int32_t>(g_tel.spEtaSec - static_cast<int32_t>(elap));
+  }
+  return g_tel.spEtaSec;
+}
+
+int32_t projectedElapsedSec() {
+  if (isActivelyCountingDown()) {
+    return g_tel.elapsedSec + static_cast<int32_t>(elapsedSinceSyncSec());
+  }
+  return g_tel.elapsedSec;
+}
+
+uint32_t currentIdleElapsedSec() {
+  const uint32_t awakeIdleSec = (millis() >= g_lastActiveOrRunMs)
+                                    ? ((millis() - g_lastActiveOrRunMs) / 1000UL)
+                                    : 0UL;
+  return g_idleElapsedBaseSec + awakeIdleSec;
+}
+
+bool isNoActiveJobIdle() {
+  return !g_tel.jobActive && !g_tel.tcWait && strcasecmp(g_tel.state, "Run") != 0;
+}
+
+uint32_t computeEffectivePollMs() {
+  const uint8_t activeView = g_prefs.viewIndex % kNumViews;
+  if (activeView == 5) {
+    return static_cast<uint32_t>(g_prefs.camPollSec) * 1000UL;
+  }
+  // Single-strike quick retry before 2nd strike triggers offline sleep
+  if (g_consecNetFails == 1) {
+    return 4000UL;
+  }
+  // Idle / paused with no active job -> exponential backoff (30s .. 30m)
+  if (g_tel.serverOnline && isNoActiveJobIdle()) {
+    const size_t idx = std::min<size_t>(kNumIdleBackoffSteps - 1, g_idleBackoffStep);
+    const uint32_t backoffMs = kIdleBackoffMs[idx];
+    if (!g_prefs.pollDynamic && g_prefs.pollMs > backoffMs) {
+      return g_prefs.pollMs;
+    }
+    return backoffMs;
+  }
+  // Dynamic poll mode: fraction of next upcoming milestone (Scheduled Pause / Tool Change -> Job Finish)
+  if (g_prefs.pollDynamic) {
+    if (g_tel.tcWait || g_tel.spWait) return 15000UL;
+    if (strcasecmp(g_tel.state, "Run") == 0) {
+      const int32_t spEta = projectedSpEtaSec();
+      const int32_t tcEta = projectedTcEtaSec();
+      const int32_t rem = projectedRemainSec();
+      int32_t targetSec = rem;
+      if (g_tel.tcHas && tcEta > 0 && (targetSec <= 0 || tcEta < targetSec)) {
+        targetSec = tcEta;
+      }
+      if (g_tel.spHas && spEta > 0 && (targetSec <= 0 || spEta < targetSec)) {
+        targetSec = spEta;
+      }
+      if (targetSec > 0) {
+        const uint8_t div = config_store::detail::clampPollDynDiv(g_prefs.pollDynDiv);
+        const uint32_t dynSec = std::max<uint32_t>(
+            config_store::kMinPollSec,
+            std::min<uint32_t>(config_store::kMaxPollSec,
+                               static_cast<uint32_t>(targetSec) / div));
+        return dynSec * 1000UL;
+      }
+      return 30000UL;
+    }
+    return 60000UL;  // Paused mid-job
+  }
+  return config_store::detail::clampPollMs(static_cast<double>(g_prefs.pollMs));
 }
 
 void formatOfflineAgeBadge(uint32_t nowMs, char* out, size_t outSize) {
@@ -484,8 +716,12 @@ void persistLastKnownState(bool forceSdSave) {
     return;
   }
   config_store::Store::saveTelemetrySnapshot(buildTelemetrySnapshot());
-  g_store.saveFrameCacheToSd(g_fbBackup, epd::kBufferBytes, g_prefs.viewIndex % kNumViews,
-                             g_prefs.showPreviewPos);
+  if (g_sdCacheDirty || g_lastCachePersistMs == 0) {
+    if (g_store.saveFrameCacheToSd(g_fbBackup, epd::kBufferBytes, g_prefs.viewIndex % kNumViews,
+                                   g_prefs.showPreviewPos)) {
+      g_sdCacheDirty = false;
+    }
+  }
   g_lastCachePersistMs = now;
 }
 
@@ -524,12 +760,16 @@ void rebootToCrossPoint() {
 }
 
 // ── Wi-Fi Connection Manager ─────────────────────────────────────────────────
-bool ensureWifiConnected(uint32_t timeoutMs = 8000) {
+bool ensureWifiConnected(uint32_t timeoutMs = 6000) {
   if (!g_cfg.hasWifi()) return false;
+  if (g_hal.pollPowerHoldNow()) {
+    g_powerHoldAbortedNet = true;
+    return false;
+  }
   if (WiFi.status() == WL_CONNECTED) return true;
 
   const uint32_t now = millis();
-  if (g_lastWifiAttemptMs != 0 && (now - g_lastWifiAttemptMs) < 4000) {
+  if (g_lastWifiAttemptMs != 0 && (now - g_lastWifiAttemptMs) < 3500) {
     return false;
   }
   g_lastWifiAttemptMs = now;
@@ -541,7 +781,11 @@ bool ensureWifiConnected(uint32_t timeoutMs = 8000) {
 
   const uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeoutMs) {
-    delay(50);
+    if (g_hal.pollPowerHoldNow()) {
+      g_powerHoldAbortedNet = true;
+      return false;
+    }
+    delay(25);
   }
   const bool ok = (WiFi.status() == WL_CONNECTED);
   if (ok) {
@@ -1045,6 +1289,24 @@ void renderLocalViewCamera(epd::Canvas& cv) {
   cv.drawButton2Line(rf.x0, rf.y0, rf.width(), rf.height(), "REFRESH", "NOW", true);
 }
 
+static bool isXteinkStatePaused(const char* st, bool toolWait) {
+  if (toolWait) return true;
+  if (!st || !st[0]) return false;
+  return (strcasecmp(st, "Hold") == 0) || (strcasecmp(st, "Pause") == 0) ||
+         (strcasecmp(st, "Tool") == 0) || (strcasecmp(st, "Door") == 0) ||
+         (strcasecmp(st, "Wait") == 0);
+}
+
+static const char* xteinkQuickMoveBlockReason() {
+  if (!g_cfg.allowMachineActions) return "LOCKED";
+  if (g_tel.jogOk) return nullptr;
+  if (g_tel.jogReason[0] != '\0') return g_tel.jogReason;
+  if (!g_tel.machineConnected) return "OFFLINE";
+  if (strcasecmp(g_tel.state, "Alarm") == 0) return "UNLOCK FIRST";
+  if (g_tel.rpm >= 10) return "SPINDLE ON";
+  return "IDLE/HOLD ONLY";
+}
+
 // `CONTROL` tab right panel (`x=[408..786), y=[52..424)`) matches `xteink_eink.py` 100%:
 //   Row 1: `(418, 98, 591, 162)` HOLD / RESUME (right half `599..772` intentionally open)
 //   Row 2: `(418,174,486,238)` FEED -10% | `(494,174,696,238)` RESET 100% | `(704,174,772,238)` +10%
@@ -1082,9 +1344,9 @@ void renderLocalViewControl(epd::Canvas& cv) {
   cv.fillRect(408, 52, 378, 36, true);
   cv.drawText(422, 63, "MACHINE CONTROLS", 2, false, 350);
 
-  const bool isHeld = (strcasecmp(g_tel.state, "Hold") == 0);
+  const bool isHeld = isXteinkStatePaused(g_tel.state, g_tel.tcWait);
   const char* holdSub =
-      g_cfg.allowMachineActions ? (isHeld ? "CYCLE RESUME" : "FEED HOLD") : "LOCKED";
+      g_cfg.allowMachineActions ? (isHeld ? "CONTINUE CUT" : "PAUSE FEED") : "LOCKED";
   char feedLbl[24];
   std::snprintf(feedLbl, sizeof(feedLbl), "FEED %d%%", g_tel.feedOv);
   char spdLbl[24];
@@ -1114,9 +1376,15 @@ void renderLocalViewControl(epd::Canvas& cv) {
       case z1_layout::ControlActionId::SpeedReset:
         cv.drawButton2Line(r.x0, r.y0, r.width(), r.height(), spdLbl, btn.sublabel, false);
         break;
-      case z1_layout::ControlActionId::JogMode:
-        cv.drawButton2Line(r.x0, r.y0, r.width(), r.height(), btn.label, btn.sublabel, false);
+      case z1_layout::ControlActionId::JogMode: {
+        const char* qmReason = xteinkQuickMoveBlockReason();
+        if (qmReason != nullptr) {
+          cv.drawButtonDisabled(r.x0, r.y0, r.width(), r.height(), "QUICK MOVE", qmReason);
+        } else {
+          cv.drawButton(r.x0, r.y0, r.width(), r.height(), "QUICK MOVE", 2, false);
+        }
         break;
+      }
       case z1_layout::ControlActionId::Unlock:
         cv.drawButton2Line(r.x0, r.y0, r.width(), r.height(), btn.label, btn.sublabel,
                            strcasecmp(g_tel.state, "Alarm") == 0);
@@ -1181,19 +1449,26 @@ void renderLocalFallbackFrame(const xteink_hal::BatteryStatus& bat) {
 }
 
 // ── CrossPoint-Style Header Drag-Down Device Quick-Settings Dropdown ─────────
-// Rendered 100% locally over `g_fb` (`x=[56..744), y=[46..472)`, 688x426 px),
-// keeping the top header (`y=[0..44)`) and its live Battery `%` visible above.
+// Single-page local sheet (`x=[56..744), y=[46..472)`, 688x426 px) with
+// [FIXED | DYN] poll mode + [-] [value] [+] steppers for Poll, Screen Refresh,
+// Light-Off, and Idle Sleep, keeping the top header + live Battery % visible.
 void drawHeaderDropdown(epd::Canvas& cv) {
   // Subtle drop shadow + clean white sheet
   cv.fillDitherRect(62, 52, 688, 426, 2);
   cv.fillRect(56, 46, 688, 426, /*black=*/false);
   cv.drawRect(56, 46, 688, 426, 3, /*black=*/true);
 
-  // Dropdown Header Row (`y=46..90`, 44 px tall)
+  // Dropdown Header Row (`y=49..90`, 41 px tall)
   cv.fillRect(59, 49, 682, 41, /*black=*/true);
-  cv.drawText(74, 62, "DEVICE SETTINGS", 2, /*black=*/false, 420);
+  char setTitle[48];
+  if (g_tel.fwMismatch && g_tel.expectedFw[0] != '\0') {
+    std::snprintf(setTitle, sizeof(setTitle), "FW UPDATE -> v%s", g_tel.expectedFw);
+  } else {
+    std::snprintf(setTitle, sizeof(setTitle), "DEVICE SETTINGS v%s", kFirmwareVersion);
+  }
+  cv.drawText(74, 62, setTitle, 2, /*black=*/false, 430);
 
-  // Header Right Action Buttons: Theme (DARK/LIGHT) | Refresh | Close (X)
+  // Header Right Action Buttons: Theme (DARK/LIGHT) | Refresh (Live Poll) | Close (X)
   if (g_prefs.darkMode) {
     cv.fillRect(520, 53, 120, 33, /*black=*/false);
     cv.drawMoonIcon(530, 61, /*black=*/true);
@@ -1210,93 +1485,108 @@ void drawHeaderDropdown(epd::Canvas& cv) {
   cv.drawRect(696, 53, 40, 33, 2, /*black=*/false);
   cv.drawCloseIcon(708, 61, /*black=*/false);
 
-  // Row 0 (`y=100..142`): Frontlight Brightness (ON/OFF + '-' + slider + '+' + '%')
-  cv.drawText(74, 114, "LIGHT", 2, true, 128);
+  // Row 0 (`y=98..136`): Frontlight Brightness (ON/OFF + '-' + slider + '+' + '%')
+  cv.drawText(74, 110, "LIGHT", 2, true, 124);
   if (g_hal.hasFrontlight()) {
-    cv.drawButton(210, 100, 68, 42, g_prefs.frontlightOn ? "ON" : "OFF", 2, g_prefs.frontlightOn);
-    cv.drawButton(286, 100, 44, 42, "-", 2, false);
-    cv.drawSlider(338, 100, 264, 42, g_prefs.frontlightPct, g_prefs.frontlightOn);
-    cv.drawButton(610, 100, 44, 42, "+", 2, false);
+    cv.drawButton(206, 98, 66, 38, g_prefs.frontlightOn ? "ON" : "OFF", 2, g_prefs.frontlightOn);
+    cv.drawButton(278, 98, 42, 38, "-", 2, false);
+    cv.drawSlider(326, 98, 272, 38, g_prefs.frontlightPct, g_prefs.frontlightOn);
+    cv.drawButton(604, 98, 42, 38, "+", 2, false);
     char pctStr[12];
     std::snprintf(pctStr, sizeof(pctStr), "%u%%", g_prefs.frontlightPct);
-    cv.drawTextRight(726, 114, pctStr, 2, true, /*grey=*/!g_prefs.frontlightOn);
+    cv.drawTextRight(726, 110, pctStr, 2, true, /*grey=*/!g_prefs.frontlightOn);
   } else {
-    cv.drawRect(210, 100, 516, 42, 2, true);
-    cv.drawTextCentered(468, 114, "NO FRONTLIGHT ON THIS MODEL", 2, true);
+    cv.drawRect(206, 98, 520, 38, 2, true);
+    cv.drawTextCentered(466, 110, "NO FRONTLIGHT ON THIS MODEL", 2, true);
   }
 
-  // Row 1 (`y=150..192`): Frontlight Warmth ('-' + slider + '+' + '%')
-  cv.drawText(74, 164, "WARMTH", 2, true, 128);
+  // Row 1 (`y=142..180`): Frontlight Warmth ('-' + slider + '+' + '%')
+  cv.drawText(74, 154, "WARMTH", 2, true, 124);
   if (g_hal.hasFrontlight()) {
-    cv.drawButton(210, 150, 44, 42, "-", 2, false);
-    cv.drawSlider(262, 150, 340, 42, g_prefs.warmthPct, true);
-    cv.drawButton(610, 150, 44, 42, "+", 2, false);
+    cv.drawButton(206, 142, 42, 38, "-", 2, false);
+    cv.drawSlider(254, 142, 344, 38, g_prefs.warmthPct, true);
+    cv.drawButton(604, 142, 42, 38, "+", 2, false);
     char warmStr[12];
     std::snprintf(warmStr, sizeof(warmStr), "%u%%", g_prefs.warmthPct);
-    cv.drawTextRight(726, 164, warmStr, 2, true);
+    cv.drawTextRight(726, 154, warmStr, 2, true);
   } else {
-    cv.drawRect(210, 150, 516, 42, 2, true);
-    cv.drawTextCentered(468, 164, "N/A ON THIS MODEL", 2, true);
+    cv.drawRect(206, 142, 520, 38, 2, true);
+    cv.drawTextCentered(466, 154, "N/A ON THIS MODEL", 2, true);
   }
 
-  // Subtle divider between frontlight sliders and selector rows
-  cv.fillDitherRect(74, 200, 652, 2, 2);
+  cv.fillDitherRect(74, 186, 652, 2, 2);
 
-  // Row 2 (`y=208..248`): Orientation (`0°` / `180°` landscape flip only)
-  cv.drawText(74, 221, "ORIENT", 2, true, 128);
-  cv.drawButton(210, 208, 254, 40, "0\xB0", 2, g_prefs.orientation == 0);
-  cv.drawButton(472, 208, 254, 40, "180\xB0", 2, g_prefs.orientation == 1);
-
-  // Row 3 (`y=256..296`): Poll Rate (`5s` / `15s` / `30s` / `1m` / `2m` / `5m`)
-  cv.drawText(74, 269, "POLL RATE", 2, true, 128);
-  static const char* const kPollLbl[6] = {"5s", "15s", "30s", "1m", "2m", "5m"};
-  for (int i = 0; i < 6; ++i) {
-    const int bx = 210 + i * 87;
-    const bool active = (g_prefs.pollMs == kPollRatePresetsMs[i]);
-    cv.drawButton(bx, 256, 81, 40, kPollLbl[i], 2, active);
+  // Row 2 (`y=194..234`): Poll Mode (`FIXED` | `DYN`) + Stepper (`-` | value | `+`)
+  cv.drawText(74, 207, "POLL", 2, true, 124);
+  cv.drawButton(206, 194, 92, 40, "FIXED", 2, !g_prefs.pollDynamic);
+  cv.drawButton(304, 194, 78, 40, "DYN", 2, g_prefs.pollDynamic);
+  cv.drawButton(396, 194, 48, 40, "-", 2, false);
+  char pollValBuf[24];
+  if (g_prefs.pollDynamic) {
+    formatDynDiv(g_prefs.pollDynDiv, pollValBuf, sizeof(pollValBuf));
+  } else {
+    formatPollInterval(g_prefs.pollMs, pollValBuf, sizeof(pollValBuf));
   }
+  cv.drawRect(450, 194, 222, 40, 2, true);
+  cv.drawTextCenteredClipped(561, 207, 210, pollValBuf, 2, true);
+  cv.drawButton(678, 194, 48, 40, "+", 2, false);
 
-  // Row 4 (`y=304..344`): Light Off Timeout (`30s` / `1m` / `2m` / `5m` / `NEVER`)
-  cv.drawText(74, 317, "LIGHT OFF", 2, true, 128);
-  static const char* const kLtLbl[5] = {"30s", "1m", "2m", "5m", "NEVER"};
-  for (int i = 0; i < 5; ++i) {
-    const int bx = 210 + i * 105;
-    const bool active = (g_prefs.lightTimeoutSec == kLightTimeoutPresetsSec[i]);
-    cv.drawButton(bx, 304, 96, 40, kLtLbl[i], 2, active);
-  }
+  // Row 3 (`y=242..282`): Local Screen Refresh (`-` | value | `+`) + Rotate (`0°` | `180°`)
+  cv.drawText(74, 255, "REFRESH", 2, true, 124);
+  cv.drawButton(206, 242, 48, 40, "-", 2, false);
+  char scrBuf[16];
+  formatScreenRefresh(g_prefs.screenRefreshSec, scrBuf, sizeof(scrBuf));
+  cv.drawRect(260, 242, 168, 40, 2, true);
+  cv.drawTextCenteredClipped(344, 255, 156, scrBuf, 2, true);
+  cv.drawButton(434, 242, 48, 40, "+", 2, false);
 
-  // Row 5 (`y=352..392`): Sleep Timeout (`5m` / `15m` / `30m` / `1h` / `NEVER`)
-  cv.drawText(74, 365, "SLEEP", 2, true, 128);
-  static const char* const kSlpLbl[5] = {"5m", "15m", "30m", "1h", "NEVER"};
-  for (int i = 0; i < 5; ++i) {
-    const int bx = 210 + i * 105;
-    const bool active = (g_prefs.sleepTimeoutMin == kSleepTimeoutPresetsMin[i]);
-    cv.drawButton(bx, 352, 96, 40, kSlpLbl[i], 2, active);
-  }
+  cv.drawButton(500, 242, 109, 40, "0\xB0", 2, g_prefs.orientation == 0);
+  cv.drawButton(617, 242, 109, 40, "180\xB0", 2, g_prefs.orientation == 1);
 
-  // Row 6 (`y=406..458`): Bottom Action Row (`WEB CONFIG` | `<-> CROSSPOINT`)
-  // Centered inside `x=[56..744)` with 18 px side margins and 12 px center gap:
-  //   Left:  `x=[74..394)`  (320x52, outlined)
-  //   Right: `x=[406..726)` (320x52, filled)
-  cv.drawButton(74, 406, 320, 52, "WEB CONFIG", 2, false);
-  cv.drawButton(406, 406, 320, 52, "<-> CROSSPOINT", 2, true);
+  // Row 4 (`y=290..330`): Light Off Timeout (`-` | value | `+`)
+  cv.drawText(74, 303, "LIGHT OFF", 2, true, 124);
+  cv.drawButton(206, 290, 48, 40, "-", 2, false);
+  char ltBuf[16];
+  formatLightTimeout(g_prefs.lightTimeoutSec, ltBuf, sizeof(ltBuf));
+  cv.drawRect(260, 290, 168, 40, 2, true);
+  cv.drawTextCenteredClipped(344, 303, 156, ltBuf, 2, true);
+  cv.drawButton(434, 290, 48, 40, "+", 2, false);
+  cv.drawText(500, 303, "NO WAKE ON TICK", 1, true, 226);
+
+  // Row 5 (`y=338..378`): Idle No-Job Sleep Timeout (`-` | value | `+`)
+  cv.drawText(74, 351, "IDLE SLP", 2, true, 124);
+  cv.drawButton(206, 338, 48, 40, "-", 2, false);
+  char slpBuf[16];
+  formatSleepTimeout(g_prefs.sleepTimeoutMin, slpBuf, sizeof(slpBuf));
+  cv.drawRect(260, 338, 168, 40, 2, true);
+  cv.drawTextCenteredClipped(344, 351, 156, slpBuf, 2, true);
+  cv.drawButton(434, 338, 48, 40, "+", 2, false);
+  cv.drawText(500, 351, "2 FAILS -> SLEEP", 1, true, 226);
+
+  // Row 6 (`y=396..454`): Bottom Action Row (`WEB CONFIG` | `<-> CROSSPOINT`)
+  cv.drawButton(74, 396, 320, 58, "WEB CONFIG", 2, false);
+  cv.drawButton(406, 396, 320, 58, "<-> CROSSPOINT", 2, true);
 
   // Highlight selected cursor for physical-button models (X4C / X4)
   if (!g_hal.hasTouchscreen()) {
-    const int c = std::max(0, std::min(9, g_modalCursor));
+    const int c = std::max(0, std::min(10, g_modalCursor));
     if (c == 0) {
       cv.drawRect(517, 50, 126, 39, 2, /*black=*/false);
     } else if (c == 1) {
       cv.drawRect(645, 50, 46, 39, 2, /*black=*/false);
-    } else if (c == 8) {
-      cv.drawRect(70, 402, 328, 60, 2, /*black=*/true);
     } else if (c == 9) {
-      cv.drawRect(402, 402, 328, 60, 2, /*black=*/true);
+      cv.drawRect(70, 392, 328, 66, 2, /*black=*/true);
+    } else if (c == 10) {
+      cv.drawRect(402, 392, 328, 66, 2, /*black=*/true);
     } else {
-      static constexpr int kRowY[6] = {100, 150, 208, 256, 304, 352};
-      static constexpr int kRowH[6] = {42, 42, 40, 40, 40, 40};
+      static constexpr int kRowY[7] = {98, 142, 194, 194, 242, 290, 338};
+      static constexpr int kRowH[7] = {38, 38, 40, 40, 40, 40, 40};
       const int idx = c - 2;
-      cv.fillRect(63, kRowY[idx] + 6, 6, kRowH[idx] - 12, true);
+      if (idx == 3) {
+        cv.drawRect(393, 191, 336, 46, 2, /*black=*/true);
+      } else {
+        cv.fillRect(63, kRowY[idx] + 6, 6, kRowH[idx] - 12, true);
+      }
     }
   }
 }
@@ -1340,16 +1630,16 @@ void drawOverlaysAndStamps(const xteink_hal::BatteryStatus& bat, bool gotBin) {
                   g_epd.controllerName());
     cv.drawText(72, 75, hdr, 2, false, 660);
 
-    const bool isHeld = (strcasecmp(g_tel.state, "Hold") == 0);
-    char pollDur[16];
-    formatPollInterval(g_prefs.pollMs, pollDur, sizeof(pollDur));
+    const bool isHeld = isXteinkStatePaused(g_tel.state, g_tel.tcWait);
+    char pollDur[20];
+    formatActivePollSummary(pollDur, sizeof(pollDur));
     char lbl0[36], lbl1[36], lbl4[36];
     if (g_cfg.allowMachineActions) {
       std::snprintf(lbl0, sizeof(lbl0), isHeld ? "CNC: RESUME JOB" : "CNC: FEED HOLD");
     } else {
       std::snprintf(lbl0, sizeof(lbl0), "HOLD/RESUME (LOCKED)");
     }
-    std::snprintf(lbl1, sizeof(lbl1), "POLL RATE: %s", pollDur);
+    std::snprintf(lbl1, sizeof(lbl1), "POLL: %s", pollDur);
     std::snprintf(lbl4, sizeof(lbl4), "XY CROSSHAIR: %s", g_prefs.showPreviewPos ? "ON" : "OFF");
 
     const char* labels[6] = {
@@ -1385,13 +1675,36 @@ void drawOverlaysAndStamps(const xteink_hal::BatteryStatus& bat, bool gotBin) {
 
     cv.drawButton(152, 266, 230, 68, resume ? "SEND RESUME" : "SEND HOLD", 2, g_modalCursor == 0);
     cv.drawButton(418, 266, 230, 68, "CANCEL", 2, g_modalCursor == 1);
+  } else if (g_modal == ModalMode::QuickMove) {
+    cv.fillDitherRect(44, 52, 712, 372, 2);
+    cv.fillRect(52, 60, 696, 356, false);
+    cv.drawRect(52, 60, 696, 356, 3, true);
+    cv.fillRect(55, 63, 690, 38, true);
+    cv.drawText(72, 75, "QUICK MOVE | LIFTS Z FIRST", 2, false, 660);
+
+    for (int i = 0; i < 4; ++i) {
+      const int col = i % 2;
+      const int row = i / 2;
+      const int bx = 76 + col * 332;
+      const int by = 118 + row * 104;
+      cv.drawButton2Line(bx, by, 316, 86, kXteinkQuickMovePresets[i].label,
+                         kXteinkQuickMovePresets[i].sublabel, g_modalCursor == i);
+    }
+    cv.drawButton(270, 336, 260, 62, "CANCEL", 2, g_modalCursor == 4);
   }
 }
 
 // ── Network Polling (`eink.bin` Streaming + `summary` JSON Fallback) ─────────
 bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
                               uint8_t* dstBuf,
-                              const char* viewOverride = nullptr) {
+                              const char* viewOverride = nullptr,
+                              bool* outConnectFailed = nullptr) {
+  if (outConnectFailed) *outConnectFailed = false;
+  if (g_hal.pollPowerHoldNow()) {
+    g_powerHoldAbortedNet = true;
+    return false;
+  }
+
   const char* viewId =
       (viewOverride && viewOverride[0] != '\0')
           ? viewOverride
@@ -1408,21 +1721,40 @@ bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
 
   WiFiClient client;
   client.setNoDelay(true);
-  client.setTimeout(5000);
+  client.setTimeout(3500);
 
   HTTPClient http;
   http.useHTTP10(true);
   http.setReuse(false);
-  http.setConnectTimeout(3000);
-  http.setTimeout(5000);
-  if (!http.begin(client, url)) return false;
+  http.setConnectTimeout(1800);
+  http.setTimeout(4000);
+  if (!http.begin(client, url)) {
+    if (outConnectFailed) *outConnectFailed = true;
+    return false;
+  }
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", ota_boot::kBoardSlug);
 
-  const char* headerKeys[] = {"X-Z1-State", "X-Z1-Tool-Wait", "X-Z1-Op-Count", "X-Z1-Tool-Count"};
-  http.collectHeaders(headerKeys, 4);
+  const char* headerKeys[] = {
+      "X-Z1-State", "X-Z1-Tool-Wait", "X-Z1-Jog-Ok", "X-Z1-Jog-Reason",
+      "X-Z1-Expected-FW", "X-Z1-FW-Mismatch",
+      "X-Z1-Op-Count", "X-Z1-Tool-Count",
+      "X-Z1-Remain-Sec", "X-Z1-Tc-Eta-Sec", "X-Z1-Tc-Has",
+      "X-Z1-Sp-Has", "X-Z1-Sp-Eta-Sec", "X-Z1-Sp-Wait", "X-Z1-Sp-Cur", "X-Z1-Sp-Cur-Ok",
+      "X-Z1-Elapsed-Sec", "X-Z1-Job-Active", "X-Z1-Pct",
+      "X-Z1-Sd-Transfer", "X-Z1-Job-Name",
+  };
+  http.collectHeaders(headerKeys, 21);
 
   const int code = http.GET();
+  if (g_hal.pollPowerHoldNow()) {
+    g_powerHoldAbortedNet = true;
+    http.end();
+    return false;
+  }
   if (code != HTTP_CODE_OK) {
+    if (outConnectFailed && code < 0) *outConnectFailed = true;
     http.end();
     return false;
   }
@@ -1443,8 +1775,13 @@ bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
   const uint32_t t0 = millis();
   uint32_t lastDataMs = t0;
   while (totalRead < epd::kBufferBytes) {
+    if (g_hal.pollPowerHoldNow()) {
+      g_powerHoldAbortedNet = true;
+      http.end();
+      return false;
+    }
     const uint32_t nowMs = millis();
-    if ((nowMs - t0) >= 8500 || (nowMs - lastDataMs) >= 3500) {
+    if ((nowMs - t0) >= 7500 || (nowMs - lastDataMs) >= 3000) {
       break;
     }
     const int avail = stream->available();
@@ -1463,7 +1800,7 @@ bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
     }
   }
 
-  if (totalRead == epd::kBufferBytes) {
+  if (totalRead == epd::kBufferBytes && !(viewOverride && viewOverride[0] != '\0')) {
     const String stHdr = http.header("X-Z1-State");
     if (stHdr.length() > 0) {
       std::snprintf(g_tel.state, sizeof(g_tel.state), "%s", stHdr.c_str());
@@ -1475,6 +1812,27 @@ bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
     } else {
       g_tel.tcWait = (strcasecmp(g_tel.state, "Tool") == 0);
     }
+    const String jogOkHdr = http.header("X-Z1-Jog-Ok");
+    if (jogOkHdr.length() > 0) {
+      g_tel.jogOk = (jogOkHdr == "1" || jogOkHdr.equalsIgnoreCase("true"));
+    } else {
+      g_tel.jogOk = g_tel.machineConnected &&
+                    (strcasecmp(g_tel.state, "Idle") == 0 ||
+                     strcasecmp(g_tel.state, "Hold") == 0 ||
+                     strcasecmp(g_tel.state, "Pause") == 0);
+    }
+    const String jogReasonHdr = http.header("X-Z1-Jog-Reason");
+    if (jogReasonHdr.length() > 0) {
+      std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "%s", jogReasonHdr.c_str());
+    } else if (g_tel.jogOk) {
+      g_tel.jogReason[0] = '\0';
+    } else if (!g_tel.machineConnected) {
+      std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "OFFLINE");
+    } else if (strcasecmp(g_tel.state, "Alarm") == 0) {
+      std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "UNLOCK FIRST");
+    } else {
+      std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "IDLE/HOLD ONLY");
+    }
     const String ocHdr = http.header("X-Z1-Op-Count");
     if (ocHdr.length() > 0) {
       g_tel.opCount = std::max<int>(0, static_cast<int>(ocHdr.toInt()));
@@ -1483,23 +1841,96 @@ bool fetchBinaryEinkFrameOnce(const xteink_hal::BatteryStatus& bat,
     if (tcHdr.length() > 0) {
       g_tel.toolCount = std::max<int>(0, static_cast<int>(tcHdr.toInt()));
     }
+    const String remHdr = http.header("X-Z1-Remain-Sec");
+    if (remHdr.length() > 0) {
+      const long rv = remHdr.toInt();
+      g_tel.remainSec = (rv > 0) ? static_cast<int>(rv) : 0;
+    }
+    const String tcEtaHdr = http.header("X-Z1-Tc-Eta-Sec");
+    if (tcEtaHdr.length() > 0) {
+      const long tv = tcEtaHdr.toInt();
+      g_tel.tcEtaSec = (tv > 0) ? static_cast<int>(tv) : 0;
+    }
+    const String tcHasHdr = http.header("X-Z1-Tc-Has");
+    if (tcHasHdr.length() > 0) {
+      g_tel.tcHas = (tcHasHdr == "1" || tcHasHdr.equalsIgnoreCase("true"));
+    }
+    const String spHasHdr = http.header("X-Z1-Sp-Has");
+    g_tel.spHas = (spHasHdr == "1" || spHasHdr.equalsIgnoreCase("true"));
+    const String spEtaHdr = http.header("X-Z1-Sp-Eta-Sec");
+    if (spEtaHdr.length() > 0) {
+      const long sv = spEtaHdr.toInt();
+      g_tel.spEtaSec = (sv > 0) ? static_cast<int>(sv) : 0;
+    } else {
+      g_tel.spEtaSec = 0;
+    }
+    const String spWaitHdr = http.header("X-Z1-Sp-Wait");
+    g_tel.spWait = (spWaitHdr == "1" || spWaitHdr.equalsIgnoreCase("true"));
+    const String spCurHdr = http.header("X-Z1-Sp-Cur");
+    g_tel.spCur = (spCurHdr == "1" || spCurHdr.equalsIgnoreCase("true"));
+    const String spCurOkHdr = http.header("X-Z1-Sp-Cur-Ok");
+    g_tel.spCurOk = (spCurOkHdr == "1" || spCurOkHdr.equalsIgnoreCase("true"));
+    const String elapHdr = http.header("X-Z1-Elapsed-Sec");
+    if (elapHdr.length() > 0) {
+      g_tel.elapsedSec = std::max<int>(0, static_cast<int>(elapHdr.toInt()));
+    }
+    const String jaHdr = http.header("X-Z1-Job-Active");
+    if (jaHdr.length() > 0) {
+      g_tel.jobActive = (jaHdr == "1" || jaHdr.equalsIgnoreCase("true"));
+    } else {
+      g_tel.jobActive = g_tel.machineConnected && isMachineBusyState(g_tel.state);
+    }
+    const String pctHdr = http.header("X-Z1-Pct");
+    if (pctHdr.length() > 0) {
+      g_tel.pct = std::max<int>(0, std::min<int>(100, static_cast<int>(pctHdr.toInt())));
+    }
+    const String sdXferHdr = http.header("X-Z1-Sd-Transfer");
+    if (sdXferHdr.length() > 0) {
+      g_tel.sdTransfer = (sdXferHdr == "1" || sdXferHdr.equalsIgnoreCase("true"));
+    }
+    const String jobNameHdr = http.header("X-Z1-Job-Name");
+    if (jobNameHdr.length() > 0) {
+      std::snprintf(g_tel.jobName, sizeof(g_tel.jobName), "%s", jobNameHdr.c_str());
+    }
+    const String expFwHdr = http.header("X-Z1-Expected-FW");
+    const String fwMisHdr = http.header("X-Z1-FW-Mismatch");
+    if (expFwHdr.length() > 0) {
+      std::snprintf(g_tel.expectedFw, sizeof(g_tel.expectedFw), "%s", expFwHdr.c_str());
+    }
+    g_tel.fwMismatch = (fwMisHdr == "1" || fwMisHdr.equalsIgnoreCase("true")) ||
+                       (g_tel.expectedFw[0] != '\0' && strcmp(g_tel.expectedFw, kFirmwareVersion) != 0);
+    if (g_tel.fwMismatch && !g_fwMismatchToasted) {
+      g_fwMismatchToasted = true;
+      char fwMsg[56];
+      std::snprintf(fwMsg, sizeof(fwMsg), "FW UPDATE: v%s -> v%s", kFirmwareVersion,
+                    g_tel.expectedFw[0] ? g_tel.expectedFw : "new");
+      setToast(fwMsg, 5000);
+    }
+    g_lastTelemetrySyncMs = millis();
+    g_syncTimeOffsetSec = 0;
   }
 
   http.end();
   return totalRead == epd::kBufferBytes;
 }
 
-bool fetchBinaryEinkFrame(const xteink_hal::BatteryStatus& bat) {
-  if (!ensureWifiConnected(4000)) return false;
+bool fetchBinaryEinkFrame(const xteink_hal::BatteryStatus& bat, bool* outConnectFailed = nullptr) {
+  if (outConnectFailed) *outConnectFailed = false;
+  if (!ensureWifiConnected(4000)) {
+    if (outConnectFailed) *outConnectFailed = true;
+    return false;
+  }
   WifiActiveGuard wifiGuard;
 
   // `g_fbBackup` always holds the last-known-good clean frame. Stream directly
-  // into `g_fb` and ONLY update `g_fbBackup` once all 48,000 bytes succeed; if
-  // both attempts fail, `refreshScreenNow` restores `g_fb` from `g_fbBackup`
-  // untouched so a partial TCP read can never corrupt the displayed screen.
+  // into `g_fb` and ONLY update `g_fbBackup` once all 48,000 bytes succeed.
+  // Skip immediate retry if TCP connect itself failed (offline server) so we
+  // fail fast (<2s) and keep the power button responsive!
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (fetchBinaryEinkFrameOnce(bat, g_fb)) {
+    bool connFailed = false;
+    if (fetchBinaryEinkFrameOnce(bat, g_fb, nullptr, &connFailed)) {
       saveCleanBackupFromFb();
+      g_sdCacheDirty = true;
       g_tel.serverOnline = true;
       g_hasEverConnected = true;
       g_lastConnectedMs = millis();
@@ -1507,25 +1938,34 @@ bool fetchBinaryEinkFrame(const xteink_hal::BatteryStatus& bat) {
       g_lastFrameWasBin = true;
       return true;
     }
-    if (attempt == 0) delay(80);
+    if (g_powerHoldAbortedNet || connFailed) {
+      if (outConnectFailed) *outConnectFailed = true;
+      return false;
+    }
+    if (attempt == 0) delay(60);
   }
   return false;
 }
 
 bool fetchSleepEinkFrame(const xteink_hal::BatteryStatus& bat) {
-  if (!g_cfg.isReadyToConnect() || !ensureWifiConnected(3500)) return false;
+  if (!g_cfg.isReadyToConnect()) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    // Tier-2 power saving may have turned Wi-Fi off between long polls; try a brief
+    // reconnect (<=2.5s) to grab the CrossPoint sleep view without stalling.
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(g_cfg.ssid.c_str(), g_cfg.password.c_str());
+    const uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 2500UL) {
+      delay(25);
+    }
+    if (WiFi.status() != WL_CONNECTED) return false;
+  }
   WifiActiveGuard wifiGuard;
 
-  // Stream the exact CrossPoint plugin sleep screen (`view=sleep`, 48,000 B)
-  // directly into `g_fb` without overwriting `g_fbBackup` (which preserves the
-  // last live monitor screen for instant wake/boot restore).
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    if (fetchBinaryEinkFrameOnce(bat, g_fb, "sleep")) {
-      return true;
-    }
-    if (attempt == 0) delay(60);
-  }
-  return false;
+  // Single fast attempt so entering sleep never stalls when server is offline.
+  return fetchBinaryEinkFrameOnce(bat, g_fb, "sleep");
 }
 
 void parseSummaryScheduleArray(JsonArray arr, SummaryScheduleItem (&out)[10], int& outCount) {
@@ -1574,6 +2014,8 @@ bool fetchSummaryJson() {
   http.setTimeout(4000);
   if (!http.begin(client, url)) return false;
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", ota_boot::kBoardSlug);
 
   const int code = http.GET();
   if (code != HTTP_CODE_OK) {
@@ -1597,16 +2039,50 @@ bool fetchSummaryJson() {
 
   g_tel.machineConnected = doc["m"] | false;
   std::snprintf(g_tel.state, sizeof(g_tel.state), "%s", doc["st"] | "Disconnected");
+  g_tel.rpm = doc["rpm"] | 0;
+  if (doc["jog_ok"].is<bool>()) {
+    g_tel.jogOk = doc["jog_ok"].as<bool>();
+  } else {
+    g_tel.jogOk = g_tel.machineConnected && g_tel.rpm < 10 &&
+                  (strcasecmp(g_tel.state, "Idle") == 0 ||
+                   strcasecmp(g_tel.state, "Hold") == 0 ||
+                   strcasecmp(g_tel.state, "Pause") == 0);
+  }
+  if (g_tel.jogOk) {
+    g_tel.jogReason[0] = '\0';
+  } else if (!g_tel.machineConnected) {
+    std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "OFFLINE");
+  } else if (strcasecmp(g_tel.state, "Alarm") == 0) {
+    std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "UNLOCK FIRST");
+  } else if (g_tel.rpm >= 10) {
+    std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "SPINDLE ON");
+  } else {
+    std::snprintf(g_tel.jogReason, sizeof(g_tel.jogReason), "IDLE/HOLD ONLY");
+  }
+  if (doc["fw"].is<const char*>()) {
+    std::snprintf(g_tel.expectedFw, sizeof(g_tel.expectedFw), "%s", doc["fw"].as<const char*>());
+    g_tel.fwMismatch = (g_tel.expectedFw[0] != '\0' && strcmp(g_tel.expectedFw, kFirmwareVersion) != 0);
+    if (g_tel.fwMismatch && !g_fwMismatchToasted) {
+      g_fwMismatchToasted = true;
+      char fwMsg[56];
+      std::snprintf(fwMsg, sizeof(fwMsg), "FW UPDATE: v%s -> v%s", kFirmwareVersion, g_tel.expectedFw);
+      setToast(fwMsg, 5000);
+    }
+  }
   g_tel.toolNum = doc["t"] | 0;
   g_tel.totalTools = doc["tt"] | 0;
   std::snprintf(g_tel.activeToolName, sizeof(g_tel.activeToolName), "%s", doc["t_name"] | "");
   trimIncompleteUtf8Tail(g_tel.activeToolName);
-  g_tel.rpm = doc["rpm"] | 0;
   g_tel.feedOv = doc["ov"] | 100;
   g_tel.spindleOv = doc["sov"] | 100;
   g_tel.pct = doc["pct"] | 0;
   g_tel.elapsedSec = doc["elap"] | 0;
   g_tel.remainSec = doc["rem"] | 0;
+  g_tel.jobActive = g_tel.machineConnected && isMachineBusyState(g_tel.state) &&
+                    (g_tel.remainSec > 0 || (doc["job"].is<const char*>() &&
+                                             std::strcmp(doc["job"].as<const char*>(), "No Job") != 0));
+  g_lastTelemetrySyncMs = millis();
+  g_syncTimeOffsetSec = 0;
 
   std::snprintf(g_tel.jobName, sizeof(g_tel.jobName), "%s", doc["job"] | "No Job");
   trimIncompleteUtf8Tail(g_tel.jobName);
@@ -1641,6 +2117,22 @@ bool fetchSummaryJson() {
   return true;
 }
 
+void armPostActionRefreshBurst(uint8_t followUpCount = 2, uint32_t settleMs = 350UL) {
+  // Brief settle delay lets the server's immediate Z1 poll reflect fast state flips
+  // (Run -> Hold / Resume) on the very first redraw, while follow-ups at +2.0s / +4.5s
+  // catch slower transitions like Abort -> Idle + spindle spindown unlocking Quick Move.
+  const uint32_t t0 = millis();
+  while ((millis() - t0) < settleMs) {
+    if (g_hal.pollPowerHoldNow()) {
+      g_powerHoldAbortedNet = true;
+      return;
+    }
+    delay(25);
+  }
+  g_postActionRefreshesLeft = followUpCount;
+  g_postActionNextRefreshMs = millis() + 2000UL;
+}
+
 bool postMachineAction(const char* action) {
   if (!g_cfg.allowMachineActions || !ensureWifiConnected(3000)) return false;
   WifiActiveGuard wifiGuard;
@@ -1666,15 +2158,156 @@ bool postMachineAction(const char* action) {
   std::snprintf(body, sizeof(body), "{\"action\":\"%s\"}", action);
   const int code = http.POST(reinterpret_cast<uint8_t*>(body), std::strlen(body));
   http.end();
-  return code >= 200 && code < 300;
+  const bool ok = (code >= 200 && code < 300);
+  if (ok) {
+    armPostActionRefreshBurst(/*followUpCount=*/2, /*settleMs=*/350UL);
+  }
+  return ok;
+}
+
+int postQuickMoveAction(const char* target) {
+  if (!g_cfg.allowMachineActions || !target || !target[0] || !ensureWifiConnected(3000)) return 0;
+  WifiActiveGuard wifiGuard;
+
+  char url[192];
+  std::snprintf(url, sizeof(url), "http://%s:%u/api/monitor/machine-action", g_cfg.host.c_str(),
+                g_cfg.port);
+
+  WiFiClient client;
+  client.setNoDelay(true);
+  client.setTimeout(3500);
+
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setReuse(false);
+  http.setConnectTimeout(2500);
+  http.setTimeout(3500);
+  if (!http.begin(client, url)) return 0;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Z1-UI", "0");
+
+  char body[80];
+  std::snprintf(body, sizeof(body), "{\"action\":\"quick_move\",\"target\":\"%s\"}", target);
+  const int code = http.POST(reinterpret_cast<uint8_t*>(body), std::strlen(body));
+  http.end();
+  if (code >= 200 && code < 300) {
+    armPostActionRefreshBurst(/*followUpCount=*/2, /*settleMs=*/350UL);
+  }
+  return code;
 }
 
 // ── Immediate Visual Tab Feedback (Before Blocking HTTP Fetch) ───────────────
-void paintImmediateTabFeedback(uint8_t viewIdx) {
+void paintImmediateTabFeedback(uint8_t prevViewIdx, uint8_t newViewIdx) {
   epd::Canvas cv(g_fb);
-  cv.drawBottomTabBar(static_cast<int>(viewIdx % kNumViews));
+  const uint8_t prev = prevViewIdx % kNumViews;
+  const uint8_t next = newViewIdx % kNumViews;
+  if (g_lastFrameWasBin && g_hasValidFrame) {
+    // Preserve the server-rendered 7x10 tab typography pixel-for-pixel by inverting
+    // only the old and new tab cells instead of redrawing with the local 5x7 scale=2 font.
+    const auto& bar = z1_layout::kTabBarRect;
+    if (prev != next) {
+      const auto& pTab = z1_layout::kTabs[prev];
+      const auto& nTab = z1_layout::kTabs[next];
+      cv.invertRect(pTab.x0 + 2, bar.y0 + 3, (pTab.x1 - pTab.x0) - 4, bar.height() - 5);
+      cv.invertRect(nTab.x0 + 2, bar.y0 + 3, (nTab.x1 - nTab.x0) - 4, bar.height() - 5);
+    }
+  } else {
+    cv.drawBottomTabBar(static_cast<int>(next));
+  }
   stampHeaderLoadingPill(cv);
   g_epd.display(g_fb, epd::RefreshMode::Fast, /*turnOff=*/false);
+}
+
+void enterIdleSleepScreen(bool manualTrigger = false, bool offlineFailure = false);
+
+// Hybrid in-place local countdown stamper for Overview (view 0) & Clock (view 1).
+// Updates only the countdown/elapsed/remaining boxes + live battery % without
+// touching Wi-Fi or waking the frontlight!
+bool stampLocalCountdownInPlace(epd::Canvas& cv) {
+  const uint8_t view = g_prefs.viewIndex % kNumViews;
+  if (view != 0 && view != 1) return false;
+  if (!isActivelyCountingDown() || g_tel.tcWait || g_tel.spWait) return false;
+
+  const int32_t pRem = projectedRemainSec();
+  const int32_t pTc = projectedTcEtaSec();
+  const int32_t pSp = projectedSpEtaSec();
+  const int32_t pElap = projectedElapsedSec();
+  const bool spSooner = g_tel.spHas && g_tel.spEtaSec > 0 &&
+                        (!g_tel.tcHas || g_tel.tcEtaSec <= 0 || g_tel.spEtaSec <= g_tel.tcEtaSec);
+  const int32_t heroSec = spSooner ? pSp : ((g_tel.tcHas && g_tel.tcEtaSec > 0) ? pTc : pRem);
+
+  char heroStr[16], elapStr[16], remStr[16];
+  formatDuration(heroSec, heroStr, sizeof(heroStr));
+  formatDuration(pElap, elapStr, sizeof(elapStr));
+  formatDuration(pRem, remStr, sizeof(remStr));
+
+  if (view == 0) {
+    // Overview hero countdown interior (`x=[32..400), y=[88..152)`)
+    cv.fillRect(32, 88, 368, 64, /*black=*/false);
+    uint8_t scale = 3;
+    for (uint8_t cand : {7, 6, 5, 4, 3}) {
+      if (epd::Canvas::textWidth(heroStr, cand) <= 358) {
+        scale = cand;
+        break;
+      }
+    }
+    cv.drawText(34, 92, heroStr, scale, /*black=*/true);
+    cv.drawText(35, 92, heroStr, scale, /*black=*/true);  // Match server bold weight
+
+    if (!g_tel.sdTransfer) {
+      // ELAPSED card value (`x=[28..270), y=[205..232)`)
+      cv.fillRect(28, 205, 242, 27, /*black=*/false);
+      cv.drawText(30, 207, elapStr, 3, /*black=*/true, 238);
+      cv.drawText(31, 207, elapStr, 3, /*black=*/true, 238);
+
+      // REMAINING card value (`x=[300..542), y=[205..232)`)
+      cv.fillRect(300, 205, 242, 27, /*black=*/false);
+      cv.drawText(302, 207, remStr, 3, /*black=*/true, 238);
+      cv.drawText(303, 207, remStr, 3, /*black=*/true, 238);
+    }
+    return true;
+  }
+
+  // View 1 (Clock): giant centered countdown (`x=[24..776), y=[102..178)`)
+  cv.fillRect(24, 102, 752, 76, /*black=*/false);
+  uint8_t scale = 5;
+  for (uint8_t cand : {9, 8, 7, 6, 5}) {
+    if (epd::Canvas::textWidth(heroStr, cand) <= 748) {
+      scale = cand;
+      break;
+    }
+  }
+  cv.drawTextCentered(400, 106, heroStr, scale, /*black=*/true);
+  cv.drawTextCentered(401, 106, heroStr, scale, /*black=*/true);
+
+  // ELAPSED & REMAINING row (`y=[232..250)`)
+  cv.fillRect(26, 232, 250, 18, /*black=*/false);
+  char elapLine[28], remLine[28];
+  std::snprintf(elapLine, sizeof(elapLine), "ELAPSED  %s", elapStr);
+  cv.drawText(28, 234, elapLine, 2, /*black=*/true);
+  cv.drawText(29, 234, elapLine, 2, /*black=*/true);
+
+  cv.fillRect(524, 232, 252, 18, /*black=*/false);
+  std::snprintf(remLine, sizeof(remLine), "REMAINING  %s", remStr);
+  cv.drawTextRight(772, 234, remLine, 2, /*black=*/true);
+  cv.drawTextRight(771, 234, remLine, 2, /*black=*/true);
+  return true;
+}
+
+bool performLocalCountdownRefresh() {
+  if (!g_hasValidFrame || !g_fbBackupValid || g_modal != ModalMode::None) return false;
+  if (!restoreCleanBackupToFb()) return false;
+  epd::Canvas cv(g_fb);
+  if (!stampLocalCountdownInPlace(cv)) return false;
+  const auto bat = g_hal.readBattery();
+  stampHeaderBattery(cv, bat);
+  if (!g_tel.serverOnline && g_hasEverConnected) {
+    stampOfflineBadge(cv, millis());
+  }
+  // NEVER wakes frontlight — silent low-power partial refresh!
+  g_epd.display(g_fb, epd::RefreshMode::Fast, /*turnOff=*/true);
+  g_lastLocalRefreshMs = millis();
+  return true;
 }
 
 // ── Refresh Cycle & Alert Handling ───────────────────────────────────────────
@@ -1684,29 +2317,52 @@ void refreshScreenNow(bool allowNetworkFetch = true) {
   bool gotSummary = false;
 
   if (allowNetworkFetch) {
-    gotBin = fetchBinaryEinkFrame(bat);
+    g_powerHoldAbortedNet = false;
+    bool binConnFailed = false;
+    gotBin = fetchBinaryEinkFrame(bat, &binConnFailed);
+    if (g_powerHoldAbortedNet) {
+      g_powerHoldAbortedNet = false;
+      enterIdleSleepScreen(/*manualTrigger=*/true, /*offlineFailure=*/false);
+      return;
+    }
     if (gotBin) {
       g_hasValidFrame = true;
       g_bootSyncing = false;
+      g_lastLocalRefreshMs = millis();
       persistLastKnownState(/*forceSdSave=*/false);
     } else {
-      gotSummary = fetchSummaryJson();
+      // Only try `/summary` fallback if TCP reached the server (e.g. HTTP error),
+      // avoiding an extra blocking connect timeout when the server is offline.
+      if (!binConnFailed) {
+        gotSummary = fetchSummaryJson();
+        if (g_powerHoldAbortedNet) {
+          g_powerHoldAbortedNet = false;
+          enterIdleSleepScreen(/*manualTrigger=*/true, /*offlineFailure=*/false);
+          return;
+        }
+      }
       if (gotSummary) {
         renderLocalFallbackFrame(bat);
         saveCleanBackupFromFb();
+        g_sdCacheDirty = true;
         g_hasValidFrame = true;
         g_bootSyncing = false;
+        g_lastLocalRefreshMs = millis();
         persistLastKnownState(/*forceSdSave=*/false);
       } else {
-        // Network fetch failed — apply 2-strike hysteresis before showing OFFLINE
         if (g_consecNetFails < 250) ++g_consecNetFails;
         if (!g_hasEverConnected || g_consecNetFails >= 2) {
           g_bootSyncing = false;
           g_tel.serverOnline = false;
         }
+        // Immediately enter sleep after 2 consecutive failed connections
+        // (keeps last image with SLEEP pill if finish time is still in the future,
+        // else shows clean Offline screen).
+        if (g_consecNetFails >= 2 && g_cfg.isReadyToConnect() && !g_webCfg.isActive()) {
+          enterIdleSleepScreen(/*manualTrigger=*/false, /*offlineFailure=*/true);
+          return;
+        }
         if (g_hasEverConnected && restoreCleanBackupToFb()) {
-          // Preserve last good screen intact; `drawOverlaysAndStamps` stamps
-          // live battery % + `SYNCING...` (strike 1) or `OFFLINE <age>` (strike 2+)!
           gotBin = g_lastFrameWasBin;
         } else {
           renderLocalFallbackFrame(bat);
@@ -1718,6 +2374,10 @@ void refreshScreenNow(bool allowNetworkFetch = true) {
     // Local-only redraw (opening/closing Header Dropdown, modals, orientation flip)
     if (g_hasEverConnected && restoreCleanBackupToFb()) {
       gotBin = g_lastFrameWasBin;
+      if (g_modal == ModalMode::None) {
+        epd::Canvas cv(g_fb);
+        stampLocalCountdownInPlace(cv);
+      }
     } else {
       renderLocalFallbackFrame(bat);
       saveCleanBackupFromFb();
@@ -1730,8 +2390,18 @@ void refreshScreenNow(bool allowNetworkFetch = true) {
   if (!g_tel.serverOnline && g_hasEverConnected) {
     g_lastOfflineBadgeRefreshMs = now;
   }
-  if (isMachineBusyState(g_tel.state)) {
+  if (allowNetworkFetch && (gotBin || gotSummary)) {
+    if (!isNoActiveJobIdle()) {
+      g_lastActiveOrRunMs = now;
+      g_idleElapsedBaseSec = 0;
+      g_idleBackoffStep = 0;
+    } else if (g_idleBackoffStep + 1 < kNumIdleBackoffSteps) {
+      ++g_idleBackoffStep;
+    }
+  } else if (isMachineBusyState(g_tel.state)) {
     g_lastActiveOrRunMs = now;
+    g_idleElapsedBaseSec = 0;
+    g_idleBackoffStep = 0;
   }
 
   // Handle tool-change visual attention flash
@@ -1813,13 +2483,14 @@ void exitWebConfigMode() {
 void selectView(uint8_t idx) {
   idx %= kNumViews;
   if (g_prefs.viewIndex != idx || g_modal != ModalMode::None) {
+    const uint8_t prevIdx = g_prefs.viewIndex % kNumViews;
     g_prefs.viewIndex = idx;
     g_selectedOp = -1;
     g_modal = ModalMode::None;
     g_forceNextCleanRefresh = true;
     config_store::Store::saveRuntimePrefs(g_prefs);
     // Instant visual feedback BEFORE any HTTP call!
-    paintImmediateTabFeedback(idx);
+    paintImmediateTabFeedback(prevIdx, idx);
   }
 }
 
@@ -1833,37 +2504,62 @@ void closeHeaderDropdown() {
   g_forceNextCleanRefresh = true;
 }
 
-void cyclePollPreset() {
-  static constexpr uint32_t kPollPresetsMs[6] = {
-      15000,   // 15s
-      30000,   // 30s (default)
-      60000,   // 60s
-      120000,  // 2m
-      300000,  // 5m
-      5000,    // 5s
-  };
-
-  uint32_t nextMs = 5000;
+template <typename T, size_t N>
+T stepPresetArray(const T (&arr)[N], T current, int delta) {
+  size_t idx = 0;
   bool matched = false;
-  for (size_t i = 0; i < 6; ++i) {
-    if (g_prefs.pollMs == kPollPresetsMs[i]) {
-      nextMs = kPollPresetsMs[(i + 1) % 6];
+  for (size_t i = 0; i < N; ++i) {
+    if (arr[i] == current) {
+      idx = i;
       matched = true;
       break;
     }
   }
   if (!matched) {
-    for (size_t i = 0; i < 5; ++i) {
-      if (g_prefs.pollMs < kPollPresetsMs[i]) {
-        nextMs = kPollPresetsMs[i];
+    for (size_t i = 0; i < N; ++i) {
+      if (arr[i] > current) {
+        idx = (delta < 0 && i > 0) ? (i - 1) : i;
         matched = true;
         break;
       }
     }
-    if (!matched) nextMs = 5000;
+    if (!matched) idx = N - 1;
+  } else {
+    if (delta > 0) {
+      idx = (idx + 1) % N;
+    } else if (delta < 0) {
+      idx = (idx + N - 1) % N;
+    }
+  }
+  return arr[idx];
+}
+
+void triggerImmediateLiveRefresh(bool& outAllowNetFetch) {
+  g_modal = ModalMode::None;
+  g_consecNetFails = 0;
+  g_idleBackoffStep = 0;
+  g_lastWifiAttemptMs = 0;
+  g_forceNextFullRefresh = true;
+  outAllowNetFetch = true;
+  if (g_hasValidFrame && restoreCleanBackupToFb()) {
+    epd::Canvas cv(g_fb);
+    stampHeaderLoadingPill(cv);
+    g_epd.display(g_fb, epd::RefreshMode::Fast, /*turnOff=*/false);
+  }
+}
+
+void cyclePollPreset() {
+  if (g_prefs.pollDynamic) {
+    g_prefs.pollDynDiv = stepPresetArray(kPollDynDivPresets, g_prefs.pollDynDiv, +1);
+    config_store::Store::saveRuntimePrefs(g_prefs);
+    char frac[16], msg[48];
+    formatDynDiv(g_prefs.pollDynDiv, frac, sizeof(frac));
+    std::snprintf(msg, sizeof(msg), "DYNAMIC POLL: %s", frac);
+    setToast(msg);
+    return;
   }
 
-  g_prefs.pollMs = nextMs;
+  g_prefs.pollMs = stepPresetArray(kPollRatePresetsMs, g_prefs.pollMs, +1);
   config_store::Store::saveRuntimePrefs(g_prefs);
 
   char dur[16];
@@ -1878,7 +2574,7 @@ void openMachineConfirmModal() {
     setToast("Set allow_machine_actions in z1_monitor.json");
     return;
   }
-  const bool isHeld = (strcasecmp(g_tel.state, "Hold") == 0);
+  const bool isHeld = isXteinkStatePaused(g_tel.state, g_tel.tcWait);
   std::snprintf(g_pendingAction, sizeof(g_pendingAction), "%s", isHeld ? "resume" : "hold");
   g_modal = ModalMode::ConfirmMachine;
   g_modalCursor = 1;  // Default cursor on CANCEL for workshop safety!
@@ -1909,7 +2605,7 @@ void executeControlOverrideAction(const z1_layout::Rect& rect, const char* actio
   outAllowNetFetch = true;
 }
 
-void executeActionsModalItem(int idx) {
+void executeActionsModalItem(int idx, bool& outAllowNetFetch) {
   switch (idx) {
     case 0:
       openMachineConfirmModal();
@@ -1918,9 +2614,7 @@ void executeActionsModalItem(int idx) {
       cyclePollPreset();
       break;
     case 2:
-      g_modal = ModalMode::None;
-      g_forceNextFullRefresh = true;
-      setToast("FULL CLEAN REFRESH");
+      triggerImmediateLiveRefresh(outAllowNetFetch);
       break;
     case 3:
       openHeaderDropdown();
@@ -1935,14 +2629,16 @@ void executeActionsModalItem(int idx) {
   }
 }
 
-bool handleHeaderDropdownTap(int16_t x, int16_t y) {
+bool handleHeaderDropdownTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
+  outAllowNetFetch = false;
+
   // Tap outside dropdown (`x=[56..744), y=[46..472)`) closes it cleanly
   if (x < 56 || x >= 744 || y < 46 || y >= 472) {
     closeHeaderDropdown();
     return true;
   }
 
-  // Dropdown Header Row (`y=46..92`): Theme | Refresh | Close (X)
+  // Dropdown Header Row (`y=46..92`): Theme | Refresh (immediate live server poll!) | Close (X)
   if (y >= 46 && y < 92) {
     if (x >= 516 && x < 644) {
       g_prefs.darkMode = !g_prefs.darkMode;
@@ -1952,8 +2648,7 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
       return true;
     }
     if (x >= 644 && x < 692) {
-      g_modal = ModalMode::None;
-      g_forceNextFullRefresh = true;
+      triggerImmediateLiveRefresh(outAllowNetFetch);
       return true;
     }
     if (x >= 692 && x < 744) {
@@ -1962,31 +2657,31 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
     }
   }
 
-  // Row 0 (`y=96..146`): Frontlight Brightness (ON/OFF + '-' + slider + '+')
-  if (g_hal.hasFrontlight() && y >= 96 && y < 146) {
-    if (x >= 206 && x < 282) {
+  // Row 0 (`y=94..139`): Frontlight Brightness (ON/OFF + '-' + slider + '+')
+  if (g_hal.hasFrontlight() && y >= 94 && y < 139) {
+    if (x >= 204 && x < 274) {
       g_prefs.frontlightOn = !g_prefs.frontlightOn;
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
       return true;
     }
-    if (x >= 282 && x < 334) {
+    if (x >= 274 && x < 322) {
       g_prefs.frontlightPct =
           (g_prefs.frontlightPct > 15) ? static_cast<uint8_t>(g_prefs.frontlightPct - 10) : 5;
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
       return true;
     }
-    if (x >= 334 && x < 606) {
-      const int rel = std::max(0, std::min(264, static_cast<int>(x) - 338));
-      const int pct = 5 + (rel * 95 + 132) / 264;
+    if (x >= 322 && x < 602) {
+      const int rel = std::max(0, std::min(272, static_cast<int>(x) - 326));
+      const int pct = 5 + (rel * 95 + 136) / 272;
       g_prefs.frontlightPct = static_cast<uint8_t>(std::max(5, std::min(100, pct)));
       g_prefs.frontlightOn = true;
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
       return true;
     }
-    if (x >= 606 && x < 658) {
+    if (x >= 602 && x < 656) {
       g_prefs.frontlightPct =
           std::min<uint8_t>(100, static_cast<uint8_t>(g_prefs.frontlightPct + 10));
       g_prefs.frontlightOn = true;
@@ -1996,24 +2691,24 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
     }
   }
 
-  // Row 1 (`y=146..196`): Frontlight Warmth ('-' + slider + '+')
-  if (g_hal.hasFrontlight() && y >= 146 && y < 196) {
-    if (x >= 206 && x < 258) {
+  // Row 1 (`y=139..184`): Frontlight Warmth ('-' + slider + '+')
+  if (g_hal.hasFrontlight() && y >= 139 && y < 184) {
+    if (x >= 204 && x < 252) {
       g_prefs.warmthPct =
           (g_prefs.warmthPct > 10) ? static_cast<uint8_t>(g_prefs.warmthPct - 10) : 0;
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
       return true;
     }
-    if (x >= 258 && x < 606) {
-      const int rel = std::max(0, std::min(340, static_cast<int>(x) - 262));
-      const int pct = (rel * 100 + 170) / 340;
+    if (x >= 252 && x < 602) {
+      const int rel = std::max(0, std::min(344, static_cast<int>(x) - 254));
+      const int pct = (rel * 100 + 172) / 344;
       g_prefs.warmthPct = static_cast<uint8_t>(std::max(0, std::min(100, pct)));
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
       return true;
     }
-    if (x >= 606 && x < 658) {
+    if (x >= 602 && x < 656) {
       g_prefs.warmthPct = std::min<uint8_t>(100, static_cast<uint8_t>(g_prefs.warmthPct + 10));
       applyFrontlightFromPrefs();
       config_store::Store::saveRuntimePrefs(g_prefs);
@@ -2021,9 +2716,53 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
     }
   }
 
-  // Row 2 (`y=204..252`): Orientation (`0°` / `180°` landscape flip only)
-  if (y >= 204 && y < 252) {
-    if (x >= 210 && x < 464) {
+  // Row 2 (`y=190..238`): Poll Mode (`FIXED` | `DYN`) + Stepper (`-` | value | `+`)
+  if (y >= 190 && y < 238) {
+    if (x >= 204 && x < 301) {
+      g_prefs.pollDynamic = false;
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 301 && x < 388) {
+      g_prefs.pollDynamic = true;
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 392 && x < 448) {
+      if (g_prefs.pollDynamic) {
+        g_prefs.pollDynDiv = stepPresetArray(kPollDynDivPresets, g_prefs.pollDynDiv, -1);
+      } else {
+        g_prefs.pollMs = stepPresetArray(kPollRatePresetsMs, g_prefs.pollMs, -1);
+      }
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 674 && x < 732) {
+      if (g_prefs.pollDynamic) {
+        g_prefs.pollDynDiv = stepPresetArray(kPollDynDivPresets, g_prefs.pollDynDiv, +1);
+      } else {
+        g_prefs.pollMs = stepPresetArray(kPollRatePresetsMs, g_prefs.pollMs, +1);
+      }
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+  }
+
+  // Row 3 (`y=238..286`): Local Screen Refresh (`-` | value | `+`) + Rotate (`0°` | `180°`)
+  if (y >= 238 && y < 286) {
+    if (x >= 204 && x < 258) {
+      g_prefs.screenRefreshSec =
+          stepPresetArray(kScreenRefreshPresetsSec, g_prefs.screenRefreshSec, -1);
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 430 && x < 488) {
+      g_prefs.screenRefreshSec =
+          stepPresetArray(kScreenRefreshPresetsSec, g_prefs.screenRefreshSec, +1);
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 498 && x < 613) {
       if (g_prefs.orientation != 0) {
         g_prefs.orientation = 0;
         applyOrientationFromPrefs();
@@ -2032,7 +2771,7 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
       }
       return true;
     }
-    if (x >= 472 && x < 726) {
+    if (x >= 613 && x < 730) {
       if (g_prefs.orientation != 1) {
         g_prefs.orientation = 1;
         applyOrientationFromPrefs();
@@ -2043,46 +2782,46 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
     }
   }
 
-  // Row 3 (`y=252..300`): Poll Rate (`5s` / `15s` / `30s` / `1m` / `2m` / `5m`)
-  if (y >= 252 && y < 300) {
-    for (int i = 0; i < 6; ++i) {
-      const int bx = 210 + i * 87;
-      if (x >= bx && x < bx + 81) {
-        g_prefs.pollMs = kPollRatePresetsMs[i];
-        config_store::Store::saveRuntimePrefs(g_prefs);
-        return true;
-      }
+  // Row 4 (`y=286..334`): Light-Off Timeout (`-` | value | `+`)
+  if (y >= 286 && y < 334) {
+    if (x >= 204 && x < 258) {
+      g_prefs.lightTimeoutSec =
+          stepPresetArray(kLightTimeoutPresetsSec, g_prefs.lightTimeoutSec, -1);
+      g_lastUserActivityMs = millis();
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 430 && x < 488) {
+      g_prefs.lightTimeoutSec =
+          stepPresetArray(kLightTimeoutPresetsSec, g_prefs.lightTimeoutSec, +1);
+      g_lastUserActivityMs = millis();
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
     }
   }
 
-  // Row 4 (`y=300..348`): Light-Off Timeout (`30s` / `1m` / `2m` / `5m` / `NEVER`)
-  if (y >= 300 && y < 348) {
-    for (int i = 0; i < 5; ++i) {
-      const int bx = 210 + i * 105;
-      if (x >= bx && x < bx + 96) {
-        g_prefs.lightTimeoutSec = kLightTimeoutPresetsSec[i];
-        g_lastUserActivityMs = millis();
-        config_store::Store::saveRuntimePrefs(g_prefs);
-        return true;
-      }
+  // Row 5 (`y=334..384`): Idle No-Job Sleep Timeout (`-` | value | `+`)
+  if (y >= 334 && y < 384) {
+    if (x >= 204 && x < 258) {
+      g_prefs.sleepTimeoutMin =
+          stepPresetArray(kSleepTimeoutPresetsMin, g_prefs.sleepTimeoutMin, -1);
+      g_lastActiveOrRunMs = millis();
+      g_idleElapsedBaseSec = 0;
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
+    }
+    if (x >= 430 && x < 488) {
+      g_prefs.sleepTimeoutMin =
+          stepPresetArray(kSleepTimeoutPresetsMin, g_prefs.sleepTimeoutMin, +1);
+      g_lastActiveOrRunMs = millis();
+      g_idleElapsedBaseSec = 0;
+      config_store::Store::saveRuntimePrefs(g_prefs);
+      return true;
     }
   }
 
-  // Row 5 (`y=348..396`): Sleep Timeout (`5m` / `15m` / `30m` / `1h` / `NEVER`)
-  if (y >= 348 && y < 396) {
-    for (int i = 0; i < 5; ++i) {
-      const int bx = 210 + i * 105;
-      if (x >= bx && x < bx + 96) {
-        g_prefs.sleepTimeoutMin = kSleepTimeoutPresetsMin[i];
-        g_lastActiveOrRunMs = millis();
-        config_store::Store::saveRuntimePrefs(g_prefs);
-        return true;
-      }
-    }
-  }
-
-  // Row 6 (`y=402..462`): Left = `WEB CONFIG` | Right = `<-> CROSSPOINT`
-  if (y >= 402 && y < 462) {
+  // Row 6 (`y=392..460`): Left = `WEB CONFIG` | Right = `<-> CROSSPOINT`
+  if (y >= 392 && y < 460) {
     if (x >= 74 && x < 398) {
       enterWebConfigMode();
       return false;
@@ -2099,10 +2838,9 @@ bool handleHeaderDropdownTap(int16_t x, int16_t y) {
 bool handleTouchTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
   outAllowNetFetch = true;
 
-  // 1. Header Quick-Settings Dropdown (100% local, zero network!)
+  // 1. Header Quick-Settings Dropdown (local, except the [Refresh] icon which triggers a live poll!)
   if (g_modal == ModalMode::HeaderDropdown) {
-    outAllowNetFetch = false;
-    return handleHeaderDropdownTap(x, y);
+    return handleHeaderDropdownTap(x, y, outAllowNetFetch);
   }
 
   // 2. ConfirmMachine modal hit-boxes
@@ -2127,6 +2865,42 @@ bool handleTouchTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
     return false;
   }
 
+  // 2b. QuickMove modal hit-boxes (`2x2` grid + CANCEL)
+  if (g_modal == ModalMode::QuickMove) {
+    for (int i = 0; i < 4; ++i) {
+      const int bx = 76 + (i % 2) * 332;
+      const int by = 118 + (i / 2) * 104;
+      if (x >= bx && x <= bx + 316 && y >= by && y <= by + 86) {
+        const z1_layout::Rect btnRect = {
+            static_cast<int16_t>(bx), static_cast<int16_t>(by),
+            static_cast<int16_t>(bx + 316), static_cast<int16_t>(by + 86),
+        };
+        paintImmediateTapFeedback(btnRect, "MOVING...");
+        const int code = postQuickMoveAction(kXteinkQuickMovePresets[i].target);
+        if (code >= 200 && code < 300) {
+          char msg[48];
+          std::snprintf(msg, sizeof(msg), "MOVE: %s", kXteinkQuickMovePresets[i].label);
+          setToast(msg);
+        } else if (code == 409) {
+          setToast("IDLE OR HOLD REQUIRED");
+        } else {
+          setToast("QUICK MOVE FAILED!");
+        }
+        g_modal = ModalMode::None;
+        g_forceNextCleanRefresh = true;
+        return true;
+      }
+    }
+    if ((x >= 270 && x <= 530 && y >= 336 && y <= 398) ||
+        (y < 436 && (x < 52 || x > 748 || y < 60 || y > 416))) {
+      g_modal = ModalMode::None;
+      g_forceNextCleanRefresh = true;
+      outAllowNetFetch = false;
+      return true;
+    }
+    return false;
+  }
+
   // 3. Actions modal hit-boxes (`2x3` grid)
   if (g_modal == ModalMode::Actions) {
     for (int i = 0; i < 6; ++i) {
@@ -2134,8 +2908,8 @@ bool handleTouchTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
       const int by = 116 + (i / 2) * 94;
       if (x >= bx && x <= bx + 316 && y >= by && y <= by + 76) {
         g_modalCursor = i;
-        executeActionsModalItem(i);
-        if (g_modal == ModalMode::HeaderDropdown) outAllowNetFetch = false;
+        outAllowNetFetch = false;
+        executeActionsModalItem(i, outAllowNetFetch);
         return true;
       }
     }
@@ -2248,7 +3022,22 @@ bool handleTouchTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
         }
         g_abortArmed = false;
         if (btn->actionId == z1_layout::ControlActionId::JogMode) {
-          setToast("Jog / Move mode is available on the 7-inch touch display");
+          if (!g_cfg.allowMachineActions) {
+            setToast("Enable remote actions in Web Config");
+            outAllowNetFetch = false;
+            return true;
+          }
+          const char* qmReason = xteinkQuickMoveBlockReason();
+          if (qmReason != nullptr) {
+            char msg[48];
+            std::snprintf(msg, sizeof(msg), "QUICK MOVE: %s", qmReason);
+            setToast(msg);
+            outAllowNetFetch = false;
+            return true;
+          }
+          g_modal = ModalMode::QuickMove;
+          g_modalCursor = 4;  // Default cursor on CANCEL for button safety
+          g_forceNextCleanRefresh = true;
           outAllowNetFetch = false;
           return true;
         }
@@ -2290,6 +3079,22 @@ bool handleTouchTap(int16_t x, int16_t y, bool& outAllowNetFetch) {
             break;
         }
         executeControlOverrideAction(btn->rect, btn->apiAction, pillLabel, outAllowNetFetch);
+        return true;
+      }
+      // Left panel bottom button (`x=[28..382), y=[370..416)`): Pause After Current Op toggle
+      constexpr z1_layout::Rect kPauseAfterOpRect{28, 370, 382, 416};
+      if (kPauseAfterOpRect.contains(x, y)) {
+        g_abortArmed = false;
+        if (!g_tel.spCurOk && !g_tel.spCur) {
+          setToast("PAUSE AFTER OP UNAVAILABLE");
+          outAllowNetFetch = false;
+          return true;
+        }
+        executeControlOverrideAction(
+            kPauseAfterOpRect,
+            "toggle_pause_after_current",
+            g_tel.spCur ? "CLEARING PAUSE..." : "ARMING PAUSE...",
+            outAllowNetFetch);
         return true;
       }
     }
@@ -2389,13 +3194,13 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
     }
     if (ev.prevView) {
       do {
-        g_modalCursor = (g_modalCursor + 9) % 10;
+        g_modalCursor = (g_modalCursor + 10) % 11;
       } while (!g_hal.hasFrontlight() && (g_modalCursor == 2 || g_modalCursor == 3));
       return true;
     }
     if (ev.nextView) {
       do {
-        g_modalCursor = (g_modalCursor + 1) % 10;
+        g_modalCursor = (g_modalCursor + 1) % 11;
       } while (!g_hal.hasFrontlight() && (g_modalCursor == 2 || g_modalCursor == 3));
       return true;
     }
@@ -2405,8 +3210,7 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
         applyDarkModeFromPrefs();
         g_forceNextCleanRefresh = true;
       } else if (g_modalCursor == 1) {
-        g_modal = ModalMode::None;
-        g_forceNextFullRefresh = true;
+        triggerImmediateLiveRefresh(outAllowNetFetch);
         return true;
       } else if (g_modalCursor == 2 && g_hal.hasFrontlight()) {
         if (!g_prefs.frontlightOn) {
@@ -2425,42 +3229,29 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
                                 : std::min<uint8_t>(100, static_cast<uint8_t>(g_prefs.warmthPct + 25));
         applyFrontlightFromPrefs();
       } else if (g_modalCursor == 4) {
-        g_prefs.orientation = (g_prefs.orientation == 0) ? 1 : 0;
-        applyOrientationFromPrefs();
-        g_forceNextCleanRefresh = true;
+        g_prefs.pollDynamic = !g_prefs.pollDynamic;
       } else if (g_modalCursor == 5) {
-        int nextIdx = 0;
-        for (int i = 0; i < 6; ++i) {
-          if (g_prefs.pollMs == kPollRatePresetsMs[i]) {
-            nextIdx = (i + 1) % 6;
-            break;
-          }
+        if (g_prefs.pollDynamic) {
+          g_prefs.pollDynDiv = stepPresetArray(kPollDynDivPresets, g_prefs.pollDynDiv, +1);
+        } else {
+          g_prefs.pollMs = stepPresetArray(kPollRatePresetsMs, g_prefs.pollMs, +1);
         }
-        g_prefs.pollMs = kPollRatePresetsMs[nextIdx];
       } else if (g_modalCursor == 6) {
-        int nextIdx = 0;
-        for (int i = 0; i < 5; ++i) {
-          if (g_prefs.lightTimeoutSec == kLightTimeoutPresetsSec[i]) {
-            nextIdx = (i + 1) % 5;
-            break;
-          }
-        }
-        g_prefs.lightTimeoutSec = kLightTimeoutPresetsSec[nextIdx];
-        g_lastUserActivityMs = millis();
+        g_prefs.screenRefreshSec =
+            stepPresetArray(kScreenRefreshPresetsSec, g_prefs.screenRefreshSec, +1);
       } else if (g_modalCursor == 7) {
-        int nextIdx = 0;
-        for (int i = 0; i < 5; ++i) {
-          if (g_prefs.sleepTimeoutMin == kSleepTimeoutPresetsMin[i]) {
-            nextIdx = (i + 1) % 5;
-            break;
-          }
-        }
-        g_prefs.sleepTimeoutMin = kSleepTimeoutPresetsMin[nextIdx];
-        g_lastActiveOrRunMs = millis();
+        g_prefs.lightTimeoutSec =
+            stepPresetArray(kLightTimeoutPresetsSec, g_prefs.lightTimeoutSec, +1);
+        g_lastUserActivityMs = millis();
       } else if (g_modalCursor == 8) {
+        g_prefs.sleepTimeoutMin =
+            stepPresetArray(kSleepTimeoutPresetsMin, g_prefs.sleepTimeoutMin, +1);
+        g_lastActiveOrRunMs = millis();
+        g_idleElapsedBaseSec = 0;
+      } else if (g_modalCursor == 9) {
         enterWebConfigMode();
         return false;
-      } else if (g_modalCursor == 9) {
+      } else if (g_modalCursor == 10) {
         rebootToCrossPoint();
         return true;
       }
@@ -2490,6 +3281,43 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
       g_forceNextCleanRefresh = true;
       return true;
     }
+  } else if (g_modal == ModalMode::QuickMove) {
+    if (ev.prevView) {
+      g_modalCursor = (g_modalCursor + 4) % 5;
+      outAllowNetFetch = false;
+      return true;
+    }
+    if (ev.nextView) {
+      g_modalCursor = (g_modalCursor + 1) % 5;
+      outAllowNetFetch = false;
+      return true;
+    }
+    if (ev.backTap) {
+      g_modal = ModalMode::None;
+      g_forceNextCleanRefresh = true;
+      outAllowNetFetch = false;
+      return true;
+    }
+    if (ev.confirmTap) {
+      if (g_modalCursor >= 0 && g_modalCursor < 4) {
+        const int idx = g_modalCursor;
+        const int code = postQuickMoveAction(kXteinkQuickMovePresets[idx].target);
+        if (code >= 200 && code < 300) {
+          char msg[48];
+          std::snprintf(msg, sizeof(msg), "MOVE: %s", kXteinkQuickMovePresets[idx].label);
+          setToast(msg);
+        } else if (code == 409) {
+          setToast("IDLE OR HOLD REQUIRED");
+        } else {
+          setToast("QUICK MOVE FAILED!");
+        }
+      } else {
+        outAllowNetFetch = false;
+      }
+      g_modal = ModalMode::None;
+      g_forceNextCleanRefresh = true;
+      return true;
+    }
   } else if (g_modal == ModalMode::Actions) {
     outAllowNetFetch = false;
     if (ev.prevView) {
@@ -2506,7 +3334,7 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
       return true;
     }
     if (ev.confirmTap) {
-      executeActionsModalItem(g_modalCursor);
+      executeActionsModalItem(g_modalCursor, outAllowNetFetch);
       return true;
     }
   } else {
@@ -2553,44 +3381,102 @@ bool handleInputEvents(const xteink_hal::InputEvents& ev, bool& outAllowNetFetch
   return dirty;
 }
 
-void enterIdleSleepScreen(bool manualTrigger = false) {
+void enterTimedDeepSleepCycle(uint32_t sleepSec, uint32_t netPollDueInSec) {
+  if (sleepSec < 5) sleepSec = 5;
+  persistLastKnownState(/*forceSdSave=*/true);
+
+  g_rtcWake = {};
+  g_rtcWake.magic = kRtcWakeMagic;
+  g_rtcWake.sleptSec = sleepSec;
+  g_rtcWake.netPollDueInSec = netPollDueInSec;
+  g_rtcWake.syncAgeSec = elapsedSinceSyncSec();
+  g_rtcWake.idleElapsedSec = currentIdleElapsedSec();
+  g_rtcWake.idleBackoffStep = g_idleBackoffStep;
+  g_rtcWake.consecNetFails = g_consecNetFails;
+  g_rtcWake.jobActive = g_tel.jobActive ? 1 : 0;
+  g_rtcWake.machineConnected = g_tel.machineConnected ? 1 : 0;
+  g_rtcWake.tcHas = g_tel.tcHas ? 1 : 0;
+  g_rtcWake.tcWait = g_tel.tcWait ? 1 : 0;
+  g_rtcWake.sdTransfer = g_tel.sdTransfer ? 1 : 0;
+  g_rtcWake.viewIndex = g_prefs.viewIndex % kNumViews;
+  g_rtcWake.remainSec = g_tel.remainSec;
+  g_rtcWake.tcEtaSec = g_tel.tcEtaSec;
+  g_rtcWake.elapsedSec = g_tel.elapsedSec;
+  std::snprintf(g_rtcWake.state, sizeof(g_rtcWake.state), "%s", g_tel.state);
+  std::snprintf(g_rtcWake.jobName, sizeof(g_rtcWake.jobName), "%s", g_tel.jobName);
+
+  g_epd.deepSleep();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(40);
+  g_hal.enterDeepSleep(epd::kPinRst, config_store::kPinSdEnable, sleepSec);
+}
+
+void enterIdleSleepScreen(bool manualTrigger, bool offlineFailure) {
+  // Clear timed-wake RTC marker so waking via Power button performs a normal interactive wake.
+  g_rtcWake.magic = 0;
+
   // Persist the live monitor framebuffer backup BEFORE painting the sleep screen
   // so waking back up restores the live monitor UI cleanly.
   persistLastKnownState(/*forceSdSave=*/true);
 
   const auto bat = g_hal.readBattery();
-  const bool gotPluginSleep = fetchSleepEinkFrame(bat);
-  if (!gotPluginSleep) {
-    // Offline fallback matching the calm plugin sleep snapshot aesthetic (no tab bar)
-    epd::Canvas cv(g_fb);
-    cv.clear(/*white=*/true);
-    cv.fillRect(0, 0, 800, 48, /*black=*/true);
-    cv.drawText(20, 16, "Z1 CNC MONITOR", 2, /*black=*/false, 440);
-    if (bat.valid) {
-      char bstr[24];
-      std::snprintf(bstr, sizeof(bstr), "%d%%%s", bat.percent, bat.charging ? "+" : "");
-      cv.drawTextRight(780, 16, bstr, 2, /*black=*/false);
-    }
 
-    cv.drawRect(36, 84, 728, 252, 3, /*black=*/true);
-    cv.drawTextCentered(400, 114, manualTrigger ? "MANUAL SLEEP SNAPSHOT" : "BATTERY SAVER SLEEP",
-                        2, /*black=*/true);
-    const char* headline = g_tel.machineConnected ? g_tel.state : "SLEEPING";
-    cv.drawTextCenteredClipped(400, 162, 680, headline, 5, /*black=*/true);
-    cv.drawHLine(72, 232, 656, /*black=*/true);
-    const char* jobLine =
-        (g_tel.jobName[0] != '\0') ? g_tel.jobName : "Server unreachable while entering sleep";
-    cv.drawTextCenteredClipped(400, 256, 680, jobLine, 2, /*black=*/true);
-    cv.drawTextCentered(400, 294, "Wi-Fi Off  |  Low-Power Deep Sleep", 2, /*black=*/true);
-    cv.drawTextCentered(400, 386, "Press POWER Button to Wake Monitor", 2, /*black=*/true);
+  // 1. Prefer the server-rendered CrossPoint sleep screen (`view=sleep`) whenever
+  //    the server is online (skipping network completely if already offline/failing).
+  bool gotPluginSleep = false;
+  if (!offlineFailure && g_tel.serverOnline && g_consecNetFails == 0) {
+    gotPluginSleep = fetchSleepEinkFrame(bat);
+  }
+
+  if (!gotPluginSleep) {
+    // 2. Server unavailable fallback: keep the existing screen (with fresh countdown +
+    //    compact top-bar `SLEEP` pill) if remaining job time is still in the future;
+    //    otherwise show the clean local Offline / Sleeping card.
+    const int32_t projRem = projectedRemainSec();
+    const bool keepLastImage = g_hasValidFrame && g_fbBackupValid && (projRem > 0);
+    if (keepLastImage && restoreCleanBackupToFb()) {
+      epd::Canvas cv(g_fb);
+      stampLocalCountdownInPlace(cv);
+      stampHeaderBattery(cv, bat);
+      stampHeaderStatusPill(cv, "SLEEP");
+    } else {
+      epd::Canvas cv(g_fb);
+      cv.clear(/*white=*/true);
+      cv.fillRect(0, 0, 800, 48, /*black=*/true);
+      cv.drawText(20, 16, "Z1 CNC MONITOR", 2, /*black=*/false, 440);
+      if (bat.valid) {
+        char bstr[24];
+        std::snprintf(bstr, sizeof(bstr), "%d%%%s", bat.percent, bat.charging ? "+" : "");
+        cv.drawTextRight(780, 16, bstr, 2, /*black=*/false);
+      }
+
+      cv.drawRect(36, 84, 728, 252, 3, /*black=*/true);
+      const char* subHdr = offlineFailure
+                               ? "SERVER DISCONNECTED - SLEEPING"
+                               : (manualTrigger ? "MANUAL SLEEP" : "BATTERY SAVER SLEEP");
+      cv.drawTextCentered(400, 114, subHdr, 2, /*black=*/true);
+      const char* headline = (offlineFailure || !g_tel.serverOnline)
+                                 ? "OFFLINE"
+                                 : (g_tel.machineConnected ? g_tel.state : "SLEEPING");
+      cv.drawTextCenteredClipped(400, 162, 680, headline, 5, /*black=*/true);
+      cv.drawHLine(72, 232, 656, /*black=*/true);
+      const char* jobLine =
+          (offlineFailure || !g_tel.serverOnline)
+              ? "Z1 Monitor server is offline or unreachable"
+              : ((g_tel.jobName[0] != '\0') ? g_tel.jobName : "No active CNC job");
+      cv.drawTextCenteredClipped(400, 256, 680, jobLine, 2, /*black=*/true);
+      cv.drawTextCentered(400, 294, "Wi-Fi Off  |  Low-Power Deep Sleep", 2, /*black=*/true);
+      cv.drawTextCentered(400, 386, "Press POWER Button to Wake Monitor", 2, /*black=*/true);
+    }
   }
 
   g_epd.display(g_fb, epd::RefreshMode::Full, /*turnOff=*/true);
   g_epd.deepSleep();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
-  delay(80);
-  g_hal.enterDeepSleep(epd::kPinRst, config_store::kPinSdEnable);
+  delay(60);
+  g_hal.enterDeepSleep(epd::kPinRst, config_store::kPinSdEnable, /*wakeTimerSec=*/0);
 }
 
 }  // namespace
@@ -2606,6 +3492,9 @@ void setup() {
 
   Serial.begin(115200);
   Serial.println(boardTag);
+
+  const bool isTimerWake =
+      (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) && (g_rtcWake.magic == kRtcWakeMagic);
 
   // Allocate clean backup/staging framebuffer (PSRAM on S3, heap on C3)
 #if defined(BOARD_HAS_PSRAM)
@@ -2627,7 +3516,15 @@ void setup() {
                           &cachedShowPos);
   applyOrientationFromPrefs();
   applyDarkModeFromPrefs();
-  g_hal.begin(g_prefs.effectiveFrontlightPct(), g_prefs.warmthPct);
+
+  // Silent Tier-3 timer wake: NEVER light up the frontlight!
+  if (isTimerWake) {
+    g_lightAutoOff = true;
+    g_hal.begin(0, g_prefs.warmthPct);
+  } else {
+    g_lightAutoOff = false;
+    g_hal.begin(g_prefs.effectiveFrontlightPct(), g_prefs.warmthPct);
+  }
 
   // Load Tier 2 compact NVS telemetry snapshot (populates `g_tel` for fallback & overlays)
   config_store::SavedTelemetrySnapshot savedSnap{};
@@ -2638,22 +3535,80 @@ void setup() {
 
   const uint32_t now = millis();
   g_lastActiveOrRunMs = now;
-  g_lastUserActivityMs = now;
+  g_lastUserActivityMs = isTimerWake ? 0 : now;
+  g_lastLocalRefreshMs = now;
 
   if (!g_cfg.hasWifi()) {
-    // First-time setup with no Wi-Fi configured: enter Web Config Mode (AP mode) cleanly!
+    g_rtcWake.magic = 0;
     enterWebConfigMode();
     return;
   }
 
   if (!g_cfg.isReadyToConnect()) {
+    g_rtcWake.magic = 0;
     renderSetupGuideScreen();
     return;
   }
 
-  // Paint restored last-known screen immediately BEFORE Wi-Fi connects (no OFFLINE flash!).
-  // Tier 1: pixel-exact 48,000 B framebuffer from MicroSD (`/.z1_monitor/last_frame.bin`).
-  // Tier 2: compact NVS telemetry snapshot rendered via local fallback view.
+  // ── Tier-3 Silent RTC Timer Wake Path ──────────────────────────────────────
+  if (isTimerWake) {
+    const RtcTimedWakeState wake = g_rtcWake;
+    g_rtcWake.magic = 0;
+
+    if (cachedFbValid && g_fbBackup) {
+      g_fbBackupValid = true;
+      g_hasValidFrame = true;
+      g_hasEverConnected = true;
+      g_lastFrameWasBin = true;
+      g_tel.serverOnline = true;
+      g_prefs.viewIndex = wake.viewIndex % kNumViews;
+      g_prefs.showPreviewPos = cachedShowPos;
+      std::memcpy(g_fb, g_fbBackup, epd::kBufferBytes);
+    }
+
+    g_tel.jobActive = (wake.jobActive != 0);
+    g_tel.machineConnected = (wake.machineConnected != 0);
+    g_tel.tcHas = (wake.tcHas != 0);
+    g_tel.tcWait = (wake.tcWait != 0);
+    g_tel.sdTransfer = (wake.sdTransfer != 0);
+    g_tel.remainSec = wake.remainSec;
+    g_tel.tcEtaSec = wake.tcEtaSec;
+    g_tel.elapsedSec = wake.elapsedSec;
+    std::snprintf(g_tel.state, sizeof(g_tel.state), "%s", wake.state);
+    std::snprintf(g_tel.jobName, sizeof(g_tel.jobName), "%s", wake.jobName);
+
+    g_syncTimeOffsetSec = wake.syncAgeSec + wake.sleptSec;
+    g_lastTelemetrySyncMs = now;
+    g_idleElapsedBaseSec = wake.idleElapsedSec + (wake.jobActive ? 0 : wake.sleptSec);
+    g_idleBackoffStep = wake.idleBackoffStep;
+    g_consecNetFails = wake.consecNetFails;
+    g_forceNextFullRefresh = false;
+    g_forceNextCleanRefresh = false;
+
+    // Check configurable idle no-job auto-sleep limit first
+    if (g_prefs.sleepTimeoutMin > 0 && isNoActiveJobIdle() &&
+        g_idleElapsedBaseSec >= static_cast<uint32_t>(g_prefs.sleepTimeoutMin) * 60UL) {
+      enterIdleSleepScreen(/*manualTrigger=*/false, /*offlineFailure=*/false);
+      return;
+    }
+
+    if (wake.sleptSec >= wake.netPollDueInSec) {
+      ensureWifiConnected(5000);
+      refreshScreenNow(/*allowNetworkFetch=*/true);
+      g_lastPollMs = millis();
+    } else {
+      // Local countdown refresh ONLY (zero Wi-Fi, zero frontlight!)
+      performLocalCountdownRefresh();
+      const uint32_t effMs = computeEffectivePollMs();
+      const uint32_t remNetMs = (wake.netPollDueInSec - wake.sleptSec) * 1000UL;
+      const uint32_t now2 = millis();
+      g_lastPollMs = (effMs > remNetMs) ? (now2 - (effMs - remNetMs)) : now2;
+    }
+    return;
+  }
+
+  // ── Normal Power-On / User Wake Path ───────────────────────────────────────
+  g_rtcWake.magic = 0;
   const auto bootBat = g_hal.readBattery();
   if (cachedFbValid && g_fbBackup) {
     g_fbBackupValid = true;
@@ -2686,14 +3641,18 @@ void setup() {
     g_epd.display(g_fb, epd::RefreshMode::Full, /*turnOff=*/true);
     g_forceNextFullRefresh = false;
   } else {
-    // Truly fresh first boot with no saved cache yet
     renderLocalFallbackFrame(bootBat);
     saveCleanBackupFromFb();
     g_epd.display(g_fb, epd::RefreshMode::Full, /*turnOff=*/true);
     g_forceNextFullRefresh = false;
   }
 
-  ensureWifiConnected(7000);
+  ensureWifiConnected(5000);
+  if (g_powerHoldAbortedNet) {
+    g_powerHoldAbortedNet = false;
+    enterIdleSleepScreen(/*manualTrigger=*/true, /*offlineFailure=*/false);
+    return;
+  }
   refreshScreenNow(/*allowNetworkFetch=*/true);
   g_lastPollMs = millis();
 }
@@ -2704,6 +3663,7 @@ void loop() {
 
   if (ev.anyActivity) {
     g_lastActiveOrRunMs = now;
+    g_idleElapsedBaseSec = 0;
     g_lastUserActivityMs = now;
 
     // Wake frontlight on first touch/key WITHOUT triggering underlying buttons!
@@ -2724,7 +3684,7 @@ void loop() {
     if (g_webCfg.isActive()) {
       g_webCfg.stop();
     }
-    enterIdleSleepScreen(/*manualTrigger=*/true);
+    enterIdleSleepScreen(/*manualTrigger=*/true, /*offlineFailure=*/false);
     return;
   }
 
@@ -2735,7 +3695,6 @@ void loop() {
                (ev.touchTap || ev.backTap || ev.confirmTap || ev.confirmDoubleTap ||
                 ev.prevView || ev.nextView || ev.powerTap || ev.swipeHoriz != 0 ||
                 ev.swipeDownFromTop)) {
-      // Consume the wake touch/key release cleanly so a second tap works immediately
       g_swallowInputUntilMs = 0;
       delay(10);
       return;
@@ -2854,44 +3813,110 @@ void loop() {
   const uint8_t activeView = g_prefs.viewIndex % kNumViews;
   const bool isCameraTab = (activeView == 5);
   const bool allowAutoPoll = (!isCameraTab) || (g_prefs.camPollSec > 0);
-  const uint32_t effectivePollMs =
-      isCameraTab ? (static_cast<uint32_t>(g_prefs.camPollSec) * 1000UL) : g_prefs.pollMs;
+  const uint32_t effectivePollMs = computeEffectivePollMs();
+  const bool localCountdownActive =
+      (g_prefs.screenRefreshSec > 0) && (activeView == 0 || activeView == 1) &&
+      isActivelyCountingDown() && g_hasValidFrame && g_fbBackupValid;
+  const uint32_t localRefreshMs = static_cast<uint32_t>(g_prefs.screenRefreshSec) * 1000UL;
 
   bool allowNet = true;
+  const bool postActionDue =
+      (g_modal == ModalMode::None) && (g_postActionRefreshesLeft > 0) &&
+      (static_cast<int32_t>(now - g_postActionNextRefreshMs) >= 0);
   if (handleInputEvents(ev, allowNet)) {
     const bool doFetch = allowNet && (g_modal == ModalMode::None);
     refreshScreenNow(/*allowNetworkFetch=*/doFetch);
     if (doFetch) g_lastPollMs = millis();
   } else if (toastExpired) {
     refreshScreenNow(/*allowNetworkFetch=*/false);
+  } else if (postActionDue) {
+    --g_postActionRefreshesLeft;
+    if (g_postActionRefreshesLeft > 0) {
+      g_postActionNextRefreshMs = now + 2500UL;
+    }
+    refreshScreenNow(/*allowNetworkFetch=*/true);
+    g_lastPollMs = millis();
   } else if (g_modal == ModalMode::None && allowAutoPoll &&
              (now - g_lastPollMs) >= effectivePollMs) {
     refreshScreenNow(/*allowNetworkFetch=*/true);
     g_lastPollMs = millis();
+  } else if (g_modal == ModalMode::None && localCountdownActive &&
+             (now - g_lastLocalRefreshMs) >= localRefreshMs) {
+    // Independent local countdown refresh: updates Overview/Clock digits ONLY,
+    // without touching Wi-Fi or waking the frontlight!
+    performLocalCountdownRefresh();
   } else if (g_modal == ModalMode::None && !g_tel.serverOnline && g_hasEverConnected &&
              (now - g_lastOfflineBadgeRefreshMs) >= 30000) {
-    // Refresh the local `OFFLINE <age>` + local CW2017 battery % badge every 30s
     refreshScreenNow(/*allowNetworkFetch=*/false);
   }
 
   // Frontlight auto-off timeout (keeps device awake & preserves saved frontlightPct;
   // next touch wakes light back to frontlightPct and swallows press+release)
+  const uint32_t nowAfter = millis();
   if (g_hal.hasFrontlight() && g_prefs.frontlightOn && g_prefs.lightTimeoutSec > 0 &&
-      !g_lightAutoOff) {
+      !g_lightAutoOff && g_lastUserActivityMs != 0) {
     const uint32_t lightLimitMs = static_cast<uint32_t>(g_prefs.lightTimeoutSec) * 1000UL;
-    if ((now - g_lastUserActivityMs) >= lightLimitMs) {
+    if ((nowAfter - g_lastUserActivityMs) >= lightLimitMs) {
       g_lightAutoOff = true;
       g_hal.setFrontlight(0, g_prefs.warmthPct);
     }
   }
 
-  // Battery-smart deep sleep after prolonged CNC inactivity (persisted in NVS)
-  if (g_prefs.sleepTimeoutMin > 0 && !isMachineBusyState(g_tel.state)) {
-    const uint32_t idleLimitMs = static_cast<uint32_t>(g_prefs.sleepTimeoutMin) * 60000UL;
-    if ((now - g_lastActiveOrRunMs) >= idleLimitMs) {
-      enterIdleSleepScreen();
+  // Configurable idle no-job auto-sleep (default 2 hours, configurable in Web Config & dropdown)
+  if (g_prefs.sleepTimeoutMin > 0 && isNoActiveJobIdle()) {
+    const uint32_t idleLimitSec = static_cast<uint32_t>(g_prefs.sleepTimeoutMin) * 60UL;
+    if (currentIdleElapsedSec() >= idleLimitSec) {
+      enterIdleSleepScreen(/*manualTrigger=*/false, /*offlineFailure=*/false);
+      return;
     }
   }
 
-  delay(10);
+  // ── Smart 3-Tier Power Management ──────────────────────────────────────────
+  //   Tier 1 (<60s to next net poll or post-action follow-up active): Wi-Fi stays associated.
+  //   Tier 2 (1m..5m waits): Wi-Fi OFF + ESP32 Light Sleep (~2-4 mA, instant wake).
+  //   Tier 3 (>=5m waits while idle): Timed Deep Sleep (~0.1 mA, silent RTC wake).
+  if (g_modal == ModalMode::None && !g_tel.tcWait && g_statusToast[0] == '\0' &&
+      g_postActionRefreshesLeft == 0) {
+    const uint32_t netElapsed = nowAfter - g_lastPollMs;
+    const uint32_t nextNetInMs =
+        allowAutoPoll ? ((netElapsed < effectivePollMs) ? (effectivePollMs - netElapsed) : 0UL)
+                      : 3600000UL;
+    uint32_t nextScrInMs = nextNetInMs;
+    if (localCountdownActive && localRefreshMs > 0) {
+      const uint32_t scrElapsed = nowAfter - g_lastLocalRefreshMs;
+      nextScrInMs = (scrElapsed < localRefreshMs) ? (localRefreshMs - scrElapsed) : 0UL;
+    }
+    const uint32_t nextWakeInMs = std::min(nextNetInMs, nextScrInMs);
+    const bool userQuiet =
+        (g_lastUserActivityMs == 0) || ((nowAfter - g_lastUserActivityMs) >= 30000UL);
+
+    // Tier 3: Timed Deep Sleep when next wake (poll or local screen tick) is >= 5 minutes away
+    if (userQuiet && nextWakeInMs >= 300000UL && g_consecNetFails == 0) {
+      uint32_t sleepSec = nextWakeInMs / 1000UL;
+      if (g_prefs.sleepTimeoutMin > 0 && isNoActiveJobIdle()) {
+        const uint32_t limitSec = static_cast<uint32_t>(g_prefs.sleepTimeoutMin) * 60UL;
+        const uint32_t curIdle = currentIdleElapsedSec();
+        const uint32_t remIdle = (curIdle < limitSec) ? (limitSec - curIdle) : 5UL;
+        sleepSec = std::min(sleepSec, std::max<uint32_t>(5UL, remIdle));
+      }
+      enterTimedDeepSleepCycle(sleepSec, (nextNetInMs + 500UL) / 1000UL);
+      return;
+    }
+
+    // Tier 2: Turn Wi-Fi OFF whenever next network poll is >= 60 s away, and use
+    // ESP32 Light Sleep (~2-4 mA) whenever frontlight is OFF & next wake >= 1 s away.
+    if (nextNetInMs >= 60000UL && g_consecNetFails == 0) {
+      if (WiFi.getMode() != WIFI_OFF) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        g_lastWifiAttemptMs = 0;
+      }
+      if (nextWakeInMs >= 1000UL && g_hal.frontlightPercent() == 0) {
+        g_hal.enterLightSleepSlice(std::min<uint32_t>(500UL, nextWakeInMs));
+        return;
+      }
+    }
+  }
+
+  delay(12);
 }

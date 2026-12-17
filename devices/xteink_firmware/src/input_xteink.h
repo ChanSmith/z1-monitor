@@ -298,22 +298,106 @@ class Hal {
     return ev;
   }
 
-  // Enters low-power deep sleep (manual Power hold or idle timeout), waking on
-  // Power button press (`GPIO3` active-LOW) while keeping Xteink power latches safe.
-  [[noreturn]] void enterDeepSleep(int8_t epdRstPin, int8_t sdEnablePin) {
+  // Lightweight non-blocking Power-button hold check safe to call INSIDE
+  // blocking Wi-Fi / HTTP loops so holding Power 1.0s ALWAYS triggers sleep
+  // even when the Z1 server is completely offline.
+  bool pollPowerHoldNow() {
+    const uint32_t now = millis();
+    const bool down = (digitalRead(3) == LOW);
+    if (down) {
+      if (powerDownAt_ == 0) {
+        powerDownAt_ = now;
+        powerHoldFired_ = false;
+      } else if (!powerHoldFired_ && (now - powerDownAt_) >= kPowerSleepHoldMs) {
+        powerHoldFired_ = true;
+        return true;
+      }
+    } else {
+      powerDownAt_ = 0;
+      powerHoldFired_ = false;
+    }
+    return false;
+  }
+
+  // Tier-2 CPU Light Sleep (~2-4 mA with Wi-Fi OFF & frontlight OFF).
+  // Wakes immediately on any physical button or touch interrupt edge, or after
+  // `sliceMs` (capped to 500 ms so touch/timer state remains responsive).
+  // Returns true if woken early by GPIO/touch, false if timer expired.
+  bool enterLightSleepSlice(uint32_t sliceMs) {
+    if (sliceMs < 20) {
+      delay(sliceMs);
+      return false;
+    }
+    // Keep LEDC PWM frontlight flicker-free whenever frontlight is active
+    if (frontlightPct_ > 0) {
+      delay(std::min<uint32_t>(sliceMs, 20));
+      return false;
+    }
+    const uint32_t clampedMs = std::min<uint32_t>(sliceMs, 500UL);
+    bool armedGpio = false;
+#if defined(BOARD_XTEINK_X4PRO)
+    for (int pin : {3, 0, 7}) {
+      if (digitalRead(pin) == HIGH) {
+        gpio_wakeup_enable(static_cast<gpio_num_t>(pin), GPIO_INTR_LOW_LEVEL);
+        armedGpio = true;
+      } else {
+        return true;  // Button already pressed!
+      }
+    }
+    if (touchReady_) {
+      const int intLvl = digitalRead(kPinTouchInt);
+      gpio_wakeup_enable(static_cast<gpio_num_t>(kPinTouchInt),
+                         (intLvl == LOW) ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+      armedGpio = true;
+    }
+#elif defined(BOARD_XTEINK_X4C)
+    for (int pin : {2, 16, 7, 15, 5, 4, 3}) {
+      if (digitalRead(pin) == HIGH) {
+        gpio_wakeup_enable(static_cast<gpio_num_t>(pin), GPIO_INTR_LOW_LEVEL);
+        armedGpio = true;
+      } else {
+        return true;
+      }
+    }
+#else
+    if (digitalRead(3) == HIGH) {
+      gpio_wakeup_enable(GPIO_NUM_3, GPIO_INTR_LOW_LEVEL);
+      armedGpio = true;
+    } else {
+      return true;
+    }
+#endif
+    if (armedGpio) {
+      esp_sleep_enable_gpio_wakeup();
+    }
+    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(clampedMs) * 1000ULL);
+    esp_light_sleep_start();
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    return (cause == ESP_SLEEP_WAKEUP_GPIO);
+  }
+
+  // Enters low-power deep sleep (manual Power hold, idle timeout, or Tier-3
+  // timed deep sleep when `wakeTimerSec > 0`), waking on Power button press
+  // (`GPIO3` active-LOW) and optionally an RTC timer while keeping Xteink
+  // power latches safe.
+  [[noreturn]] void enterDeepSleep(int8_t epdRstPin, int8_t sdEnablePin,
+                                   uint32_t wakeTimerSec = 0) {
     // Wait until Power button (GPIO3, active-LOW) is cleanly released before arming
     // low-level wakeup so holding Power to enter sleep never triggers an instant wake!
     pinMode(3, INPUT_PULLUP);
-    const uint32_t waitStart = millis();
-    uint32_t highSince = 0;
-    while ((millis() - waitStart) < 10000UL) {
-      if (digitalRead(3) == HIGH) {
-        if (highSince == 0) highSince = millis();
-        if ((millis() - highSince) >= 120UL) break;
-      } else {
-        highSince = 0;
+    if (digitalRead(3) == LOW) {
+      const uint32_t waitStart = millis();
+      uint32_t highSince = 0;
+      while ((millis() - waitStart) < 10000UL) {
+        if (digitalRead(3) == HIGH) {
+          if (highSince == 0) highSince = millis();
+          if ((millis() - highSince) >= 120UL) break;
+        } else {
+          highSince = 0;
+        }
+        delay(10);
       }
-      delay(10);
     }
 
 #if defined(BOARD_XTEINK_X4PRO)
@@ -356,13 +440,23 @@ class Hal {
     rtc_gpio_pullup_en(GPIO_NUM_3);
     rtc_gpio_pulldown_dis(GPIO_NUM_3);
     esp_sleep_enable_ext1_wakeup(1ULL << 3, ESP_EXT1_WAKEUP_ANY_LOW);
+    if (wakeTimerSec > 0) {
+      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeTimerSec) * 1000000ULL);
+    }
     gpio_deep_sleep_hold_en();
     esp_deep_sleep_start();
 #else
     (void)epdRstPin;
     (void)sdEnablePin;
     esp_deep_sleep_enable_gpio_wakeup(1ULL << 3, ESP_GPIO_WAKEUP_GPIO_LOW);
-    digitalWrite(13, LOW);
+    if (wakeTimerSec > 0) {
+      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeTimerSec) * 1000000ULL);
+      digitalWrite(13, HIGH);
+      gpio_hold_en(GPIO_NUM_13);
+      gpio_deep_sleep_hold_en();
+    } else {
+      digitalWrite(13, LOW);
+    }
     esp_deep_sleep_start();
 #endif
     while (true) {

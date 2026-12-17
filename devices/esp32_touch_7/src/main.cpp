@@ -17,7 +17,14 @@ touch_ui::UiContext g_ui;
 
 uint32_t g_lastActivityMs = 0;
 uint32_t g_lastPollMs = 0;
+uint8_t g_postActionRefreshesLeft = 0;
+uint32_t g_postActionNextRefreshMs = 0;
 bool g_dirty = true;
+
+void armPostActionRefreshBurst(uint32_t nowMs) {
+  g_postActionRefreshesLeft = 3;
+  g_postActionNextRefreshMs = nowMs + 350UL;
+}
 
 void renderNow(uint32_t nowMs) {
   const auto portal = web_config::info(nowMs);
@@ -249,6 +256,7 @@ void loop() {
           if (act.apiAction != nullptr) {
             String msg;
             const bool ok = z1_client::sendMachineAction(act.apiAction, msg);
+            if (ok) armPostActionRefreshBurst(millis());
             g_ui.toastText = ok ? (String("SENT: ") + act.apiAction) : (String("ERR: ") + msg);
             g_ui.toastOk = ok;
             g_ui.toastUntilMs = millis() + 1800;
@@ -262,6 +270,7 @@ void loop() {
           const bool ok = z1_client::sendJog(act.hasX, act.valX, act.hasY, act.valY,
                                              act.hasZ, act.valZ, act.feedMmMin,
                                              !act.continuousPulse, msg);
+          if (ok && !act.continuousPulse) armPostActionRefreshBurst(millis());
           if (!ok || !act.continuousPulse) {
             g_ui.toastText = ok ? "JOG SENT" : (String("JOG ERR: ") + msg);
             g_ui.toastOk = ok;
@@ -276,7 +285,21 @@ void loop() {
           String msg;
           const bool ok = z1_client::sendGoto(act.hasX, act.valX, act.hasY, act.valY,
                                               act.hasZ, act.valZ, act.feedMmMin, msg);
+          if (ok) armPostActionRefreshBurst(millis());
           g_ui.toastText = ok ? "GOTO SENT" : (String("GOTO ERR: ") + msg);
+          g_ui.toastOk = ok;
+          g_ui.toastUntilMs = millis() + 1800;
+          g_dirty = true;
+          break;
+        }
+
+        case touch_ui::UiActionType::QuickMove: {
+          renderNow(nowMs);
+          String msg;
+          const bool ok = z1_client::sendQuickMove(act.quickMoveTarget, msg);
+          if (ok) armPostActionRefreshBurst(millis());
+          const char* lbl = (act.quickMoveLabel && act.quickMoveLabel[0]) ? act.quickMoveLabel : "QUICK MOVE";
+          g_ui.toastText = ok ? (String("MOVE: ") + lbl) : (String("MOVE ERR: ") + msg);
           g_ui.toastOk = ok;
           g_ui.toastUntilMs = millis() + 1800;
           g_dirty = true;
@@ -311,6 +334,7 @@ void loop() {
       renderNow(nowMs);
       String msg;
       const bool ok = z1_client::sendMachineAction(holdAct.apiAction, msg);
+      if (ok) armPostActionRefreshBurst(millis());
       g_ui.toastText = ok ? (String("SENT: ") + holdAct.apiAction) : (String("ERR: ") + msg);
       g_ui.toastOk = ok;
       g_ui.toastUntilMs = millis() + 2000;
@@ -385,11 +409,22 @@ void loop() {
   z1_client::ensureWifiSta(nowMs);
 
   const bool udpWake = z1_client::pollUdpWakeup(nowMs);
+  const bool postActionDue =
+      (g_postActionRefreshesLeft > 0) &&
+      (static_cast<int32_t>(nowMs - g_postActionNextRefreshMs) >= 0);
   uint32_t pollMs = static_cast<uint32_t>(g_cfg.pollSec) * 1000UL;
   if (curSt.xferActive && pollMs > 1500UL) {
     pollMs = 1500UL;
   }
-  if (udpWake || g_lastPollMs == 0 || (nowMs - g_lastPollMs >= pollMs)) {
+  if (udpWake || postActionDue || g_lastPollMs == 0 || (nowMs - g_lastPollMs >= pollMs)) {
+    if (postActionDue && g_postActionRefreshesLeft > 0) {
+      --g_postActionRefreshesLeft;
+      if (g_postActionRefreshesLeft == 2) {
+        g_postActionNextRefreshMs = nowMs + 1450UL;  // ~1.8s after action
+      } else if (g_postActionRefreshesLeft == 1) {
+        g_postActionNextRefreshMs = nowMs + 2200UL;  // ~4.0s after action (catches spindle spindown)
+      }
+    }
     g_lastPollMs = nowMs;
     const bool ok = z1_client::pollSummaryNow(nowMs);
     if (ok && g_ui.activeTab == 4) {

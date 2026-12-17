@@ -4,8 +4,11 @@
 #include <stdint.h>
 #include <vector>
 #include "config_store.h"
+#include "fw_version_gen.h"
 
 namespace z1_client {
+
+constexpr const char* kFirmwareVersion = Z1_FW_VERSION;
 
 constexpr uint16_t kNotifyUdpPort = 8422;
 constexpr int16_t kPreviewSrcWidth = 800;
@@ -20,11 +23,14 @@ struct ToolItem {
 };
 
 struct OpItem {
+  int index = 0;
   int tool = 0;
   String name;
   int etaSec = 0;
   bool done = false;
   bool active = false;
+  bool pauseAfter = false;
+  bool pauseEligible = false;
 };
 
 struct MonitorState {
@@ -57,6 +63,14 @@ struct MonitorState {
   String tcName;
   int tcLeft = 0;
 
+  bool spHas = false;
+  int spEtaSec = 0;
+  bool spCur = false;
+  bool spCurOk = false;
+  bool spWait = false;
+  int spSeg = -1;
+  String spOp;
+
   float wx = 0.0f;
   float wy = 0.0f;
   float wz = 0.0f;
@@ -69,6 +83,9 @@ struct MonitorState {
   String xferStage;       // "uploading" | "downloading" | "checking_md5" | "starting"
   uint32_t xferDoneBytes = 0;
   uint32_t xferTotalBytes = 0;
+
+  String expectedFwVersion;
+  bool fwMismatch = false;
 
   std::vector<ToolItem> tools;
   std::vector<OpItem> ops;
@@ -94,6 +111,7 @@ bool sendJog(bool hasDx, float dx, bool hasDy, float dy, bool hasDz, float dz,
              float feedMmMin, bool pollAfter, String& msgOut);
 bool sendGoto(bool hasX, float x, bool hasY, float y, bool hasZ, float z,
               float feedMmMin, String& msgOut);
+bool sendQuickMove(const char* target, String& msgOut);
 bool fetchPreviewBitmapNow();
 
 // Local 1 Hz countdown interpolation (returns true if state ticked)

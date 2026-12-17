@@ -31,14 +31,17 @@ namespace ota_boot {
 alignas(4) extern const char kCrossPointBoardTag[] __attribute__((used)) =
     "CROSSPOINT-BOARD-V1:x4pro;";
 static constexpr const char* kBoardShortName = "Xteink X4 Pro";
+static constexpr const char* kBoardSlug = "x4pro";
 #elif defined(BOARD_XTEINK_X4C)
 alignas(4) extern const char kCrossPointBoardTag[] __attribute__((used)) =
     "CROSSPOINT-BOARD-V1:x4c;";
 static constexpr const char* kBoardShortName = "Xteink X4 Classic";
+static constexpr const char* kBoardSlug = "x4c";
 #else
 alignas(4) extern const char kCrossPointBoardTag[] __attribute__((used)) =
     "CROSSPOINT-BOARD-V1:x4;";
 static constexpr const char* kBoardShortName = "Xteink X4";
+static constexpr const char* kBoardSlug = "x4";
 #endif
 
 // Touch every byte of the board tag through a volatile sink so --gc-sections never strips it.

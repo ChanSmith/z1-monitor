@@ -29,6 +29,9 @@ data class Z1OpSummary(
     val etaSec: Int,
     val done: Boolean,
     val active: Boolean,
+    val index: Int = 0,
+    val pauseAfter: Boolean = false,
+    val pauseEligible: Boolean = false,
 )
 
 data class Z1SummarySnapshot(
@@ -54,6 +57,13 @@ data class Z1SummarySnapshot(
     val tcTool: Int,
     val tcName: String = "",
     val tcLeft: Int = 0,
+    val spHas: Boolean = false,
+    val spEtaSec: Int = 0,
+    val spCur: Boolean = false,
+    val spCurOk: Boolean = false,
+    val spWait: Boolean = false,
+    val spSeg: Int = -1,
+    val spOp: String = "",
     val wx: Double = 0.0,
     val wy: Double = 0.0,
     val wz: Double = 0.0,
@@ -93,6 +103,12 @@ data class EndpointPlan(
     val isLanRecoveryProbe: Boolean = false,
 )
 
+data class OpenedEventsStream(
+    val conn: HttpURLConnection,
+    val viaRemote: Boolean,
+    val sourceEndpoint: String,
+)
+
 object Z1Prefs {
     private const val PREFS_NAME = "z1_monitor_widget_prefs"
     private const val KEY_SERVER_URL = "server_url"
@@ -102,6 +118,12 @@ object Z1Prefs {
     private const val KEY_ABORT_HOLD_MODE = "abort_hold_mode"
     private const val KEY_CAM_ENHANCE = "cam_enhance"
     private const val KEY_CAM_ZOOM_2X = "cam_zoom_2x"
+    private const val KEY_PERSISTENT_NOTIF = "persistent_notif_enabled"
+    private const val KEY_NOTIF_PROMOTE_MIN = "notif_promote_minutes"
+    private const val KEY_TOOL_ALARM_ENABLED = "tool_change_alarm_enabled"
+    private const val KEY_FINISH_ALARM_ENABLED = "job_finish_alarm_enabled"
+    private const val KEY_LAST_TOOL_SWAP_KEY = "notif_last_tool_swap_key"
+    private const val KEY_LAST_ACTIVE_SEEN_MS = "notif_last_active_seen_ms"
     private const val KEY_PINNED_FP = "pinned_tls_fp"
     private const val KEY_PAIRED_LAN = "paired_lan_url"
     private const val KEY_AUTH_TOKEN = "auth_token"
@@ -359,6 +381,87 @@ object Z1Prefs {
             .getBoolean(KEY_CAM_ZOOM_2X, false)
     }
 
+    fun isPersistentNotifEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PERSISTENT_NOTIF, true)
+    }
+
+    fun setPersistentNotifEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PERSISTENT_NOTIF, enabled)
+            .apply()
+    }
+
+    /**
+     * Threshold in minutes before the next tool change or job finish at which the
+     * persistent notification automatically promotes from Silent (`IMPORTANCE_LOW`)
+     * to Prominent (`IMPORTANCE_DEFAULT`, silent sound/vibe, Clock-timer style):
+     *   -1 = Always prominent
+     *    0 = Always silent
+     *   >0 = Promote when <= N minutes remain (default: 10 min)
+     */
+    fun getNotifPromoteMinutes(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_NOTIF_PROMOTE_MIN, 10)
+    }
+
+    fun setNotifPromoteMinutes(context: Context, minutes: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_NOTIF_PROMOTE_MIN, minutes)
+            .apply()
+    }
+
+    fun isToolChangeAlarmEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TOOL_ALARM_ENABLED, true)
+    }
+
+    fun setToolChangeAlarmEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TOOL_ALARM_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isJobFinishAlarmEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FINISH_ALARM_ENABLED, false)
+    }
+
+    fun setJobFinishAlarmEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FINISH_ALARM_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getLastToolSwapKey(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_TOOL_SWAP_KEY, "")
+            .orEmpty()
+    }
+
+    fun setLastToolSwapKey(context: Context, key: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_TOOL_SWAP_KEY, key)
+            .apply()
+    }
+
+    fun getLastActiveSeenMs(context: Context): Long {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_ACTIVE_SEEN_MS, 0L)
+    }
+
+    fun setLastActiveSeenMs(context: Context, epochMs: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_ACTIVE_SEEN_MS, epochMs)
+            .apply()
+    }
+
     fun setCameraZoom2x(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -459,7 +562,11 @@ object Z1SummaryClient {
         conn.readTimeout = readTimeoutMs
         conn.useCaches = false
         conn.setRequestProperty("X-Z1-UI", "0")
+        conn.setRequestProperty("X-Z1-Device", "android")
         conn.setRequestProperty("Cache-Control", "no-store")
+        if (pinnedFp.isNullOrBlank()) {
+            conn.setRequestProperty("X-Z1-Notify-Port", Z1UdpPushListener.DEFAULT_NOTIFY_PORT.toString())
+        }
         if (!bearerToken.isNullOrBlank()) {
             conn.setRequestProperty("Authorization", "Bearer $bearerToken")
         }
@@ -595,12 +702,18 @@ object Z1SummaryClient {
                     etaSec = o.optInt("eta", 0).coerceAtLeast(0),
                     done = o.optBoolean("done", false),
                     active = o.optBoolean("active", false),
+                    index = o.optInt("i", i),
+                    pauseAfter = o.optBoolean("pa", false),
+                    pauseEligible = o.optBoolean("pe", false),
                 )
             )
         }
         val connected = obj.optBoolean("m", false)
         val stateStr = obj.optString("st", "Idle")
-        val defaultJogOk = connected && stateStr.lowercase(Locale.US) in setOf("idle", "check", "jog")
+        val stateLow = stateStr.lowercase(Locale.US)
+        val rpmVal = obj.optInt("rpm", 0)
+        val defaultJogOk = connected && rpmVal < 10 &&
+            stateLow in setOf("idle", "check", "jog", "hold", "pause")
 
         val sdXferObj = obj.optJSONObject("sd_transfer")
         val xferActive: Boolean
@@ -688,6 +801,13 @@ object Z1SummaryClient {
             tcTool = obj.optInt("tc_t", 0),
             tcName = obj.optString("tc_name", ""),
             tcLeft = obj.optInt("tc_left", 0),
+            spHas = obj.optBoolean("sp_has", false),
+            spEtaSec = obj.optInt("sp_eta", 0).coerceAtLeast(0),
+            spCur = obj.optBoolean("sp_cur", false),
+            spCurOk = obj.optBoolean("sp_cur_ok", false),
+            spWait = obj.optBoolean("sp_wait", false),
+            spSeg = obj.optInt("sp_seg", -1),
+            spOp = obj.optString("sp_op", ""),
             wx = obj.optDouble("wx", 0.0),
             wy = obj.optDouble("wy", 0.0),
             wz = obj.optDouble("wz", 0.0),
@@ -1156,6 +1276,81 @@ object Z1SummaryClient {
         return postPathWithRouting(context, "/api/monitor/machine-action", payload)
     }
 
+    fun setScheduledPause(context: Context, segmentIndex: Int): Z1ActionResult {
+        return postPathWithRouting(
+            context,
+            "/api/monitor/scheduled-pause",
+            JSONObject().put("segment_index", segmentIndex),
+        )
+    }
+
+    fun togglePauseAfterCurrent(context: Context): Z1ActionResult {
+        return postPathWithRouting(
+            context,
+            "/api/monitor/scheduled-pause",
+            JSONObject().put("action", "toggle_current"),
+        )
+    }
+
+    fun openEventsStream(context: Context): OpenedEventsStream? {
+        val lanUrl = Z1Prefs.getServerUrl(context)
+        val remoteUrl = Z1Prefs.getRemoteUrl(context)
+        val pinnedFp = Z1Prefs.getPinnedFingerprint(context)
+        val activeEndpoint = Z1Prefs.getActiveEndpoint(context)
+        val onWifi = isOnWifi(context)
+        val hasVpn = hasVpnTransport(context)
+        val nowMs = System.currentTimeMillis()
+        val plan = buildEndpointPlan(
+            lanUrl = lanUrl,
+            remoteUrl = remoteUrl,
+            pinnedFp = pinnedFp,
+            activeEndpoint = activeEndpoint,
+            onWifi = onWifi,
+            hasVpn = hasVpn,
+            nowMs = nowMs,
+            lastLanProbeMs = Z1Prefs.getLastLanProbeAtMs(context),
+            lastSeenOnWifi = Z1Prefs.getLastSeenOnWifi(context),
+            preferLanProbe = false,
+        )
+
+        fun tryOpen(mode: String, baseUrl: String): OpenedEventsStream? {
+            if (baseUrl.isBlank()) return null
+            return try {
+                val viaRemote = (mode == Z1Prefs.ENDPOINT_REMOTE)
+                val token = if (viaRemote) {
+                    if (pinnedFp.length != 64) return null
+                    var tok = Z1Prefs.getValidToken(context)
+                    if (tok.isEmpty()) {
+                        tok = authenticateRemote(context, baseUrl, pinnedFp).orEmpty()
+                    }
+                    if (tok.isEmpty()) return null
+                    tok
+                } else {
+                    null
+                }
+                val conn = openConnection(
+                    fullUrl = "$baseUrl/api/monitor/events",
+                    method = "GET",
+                    pinnedFp = if (viaRemote) pinnedFp else null,
+                    bearerToken = token,
+                    connectTimeoutMs = if (viaRemote) 3500 else 1800,
+                    readTimeoutMs = 25_000,
+                )
+                conn.setRequestProperty("Accept", "text/event-stream")
+                OpenedEventsStream(conn = conn, viaRemote = viaRemote, sourceEndpoint = baseUrl)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        return tryOpen(plan.primaryMode, plan.primaryUrl)
+            ?: if (plan.fallbackMode != null && plan.fallbackUrl != null) {
+                tryOpen(plan.fallbackMode, plan.fallbackUrl)
+            } else {
+                null
+            }
+    }
+
     fun cancelActiveUpload(context: Context): Z1ActionResult {
         return postPathWithRouting(context, "/api/z1/jobs/cancel", JSONObject())
     }
@@ -1438,6 +1633,12 @@ object Z1SummaryClient {
             }
             else -> "${s / 86400}d"
         }
+    }
+
+    fun computeLiveItemEtaSec(baseSec: Int, isActive: Boolean, liveDeltaSec: Int): Int {
+        val clampedBase = baseSec.coerceAtLeast(0)
+        if (!isActive || liveDeltaSec <= 0) return clampedBase
+        return (clampedBase - liveDeltaSec).coerceAtLeast(0)
     }
 
     fun parseColonDurationSec(raw: String): Int? {

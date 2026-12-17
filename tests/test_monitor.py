@@ -1701,9 +1701,15 @@ vm.runInContext(`
 
         ex_cfg = json.loads((fw_dir / "z1_monitor.example.json").read_text(encoding="utf-8"))
         assert ex_cfg.get("poll_sec") == 30
+        assert ex_cfg.get("screen_refresh_sec") == 60
+        assert ex_cfg.get("idle_sleep_min") == 120
 
         fw_main = (fw_dir / "src/main.cpp").read_text(encoding="utf-8")
-        for preset_tok in ("15000", "30000", "60000", "120000", "300000", "5000", "REFRESH INTERVAL: %s"):
+        for preset_tok in (
+            "10000", "30000", "60000", "300000", "600000",
+            "1800000", "3600000", "7200000", "14400000", "28800000",
+            "REFRESH INTERVAL: %s",
+        ):
             assert preset_tok in fw_main, f"Missing {preset_tok} in xteink_firmware/src/main.cpp"
 
         epd_hdr = (fw_dir / "src/epd_ssd1677.h").read_text(encoding="utf-8")
@@ -6186,6 +6192,39 @@ def test_jog_goto_protocol_and_safety_guard(tmp_path):
             )
             assert r_busy_jog.status_code == 409
 
+            # When paused in Hold or Pause with spindle stopped (even with an active SD job loaded!),
+            # jogging MUST be allowed so the tool can be moved out of the way to access the workpiece.
+            svc._live_sd_filename = "coin_obverse.nc"
+            svc._live_telem.has_p_field = True
+            svc._live_telem.played_lines = 450
+            svc._live_telem.file_pct = 25.0
+            for paused_st in ("Hold", "Pause"):
+                svc._live_telem.state = paused_st
+                svc._live_telem.rpm = 0.0
+                assert client.get("/api/monitor/summary").json()["jog_ok"] is True
+                mock_tcp.send_jog.reset_mock()
+                r_hold_jog = client.post(
+                    "/api/monitor/machine-action",
+                    json={"action": "jog", "dz": 15.0, "feed": 600},
+                )
+                assert r_hold_jog.status_code == 200
+                mock_tcp.send_jog.assert_called_once_with(dx=None, dy=None, dz=15.0, feed=600.0)
+                # Still blocked if spindle is spinning (>= 10 RPM)!
+                svc._live_telem.rpm = 5000.0
+                assert client.get("/api/monitor/summary").json()["jog_ok"] is False
+                assert (
+                    client.post(
+                        "/api/monitor/machine-action",
+                        json={"action": "jog", "dz": 5.0, "feed": 600},
+                    ).status_code
+                    == 409
+                )
+
+            # Clear paused job flags before Idle goto test
+            svc._live_sd_filename = None
+            svc._live_telem.has_p_field = False
+            svc._live_telem.played_lines = 0
+            svc._live_telem.file_pct = 0.0
             svc._live_telem.state = "Idle"
             svc._live_telem.rpm = 0.0
             r_idle_goto = client.post(
@@ -6339,7 +6378,7 @@ def test_z1_direct_job_api_and_tool_change_confirm_end_to_end(tmp_path):
     def _status_frame() -> bytes:
         st = mock_state["state"]
         blow = mock_state["blowing_mode"]
-        payload = f"<{st}|MPos:0,0,0|WPos:0,0,0|F:0,0,100|S:0,0,100,0,28.0,29.0,{blow},0,0,0|T:1,0.0>"
+        payload = f"<{st}|MPos:-100.0,-100.0,-20.0|WPos:0.0,0.0,0.0|F:0,0,100|S:0,0,100,0,28.0,29.0,{blow},0,0,0|T:1,0.0>"
         return build_frame(PTYPE_STATUS_RES, payload.encode("utf-8"))
 
     def _server_loop() -> None:
@@ -6779,6 +6818,21 @@ assert.strictEqual(s.next_tool_change.waiting_now, true);
 backend.machineAction({ action: "confirm_tool_change" });
 s = backend.getStatus();
 assert.strictEqual(s.machine.state, "Run");
+
+// 5. Standalone USB canManualJog allows Hold/Pause with active job when spindle stopped, blocks if rpm >= 10
+const usbCli = new Z.Z1WebSerialClient();
+usbCli.connected = true;
+usbCli.sdFilename = "coin.nc";
+usbCli.telem.has_p_field = true;
+usbCli.telem.played_lines = 100;
+usbCli.telem.file_pct = 20;
+usbCli.telem.state = "Hold";
+usbCli.telem.rpm = 0;
+assert.strictEqual(usbCli.canManualJog(), true);
+usbCli.telem.state = "Pause";
+assert.strictEqual(usbCli.canManualJog(), true);
+usbCli.telem.rpm = 5000;
+assert.strictEqual(usbCli.canManualJog(), false);
 console.log(JSON.stringify({ ok: true, segments: s.segments.length }));
 """
     proc = subprocess.run(
@@ -6878,7 +6932,7 @@ def test_z1_async_upload_progress_cancel_and_bidirectional_displays():
                 conn.sendall(
                     build_frame(
                         PTYPE_STATUS_RES,
-                        b"<Idle|MPos:0.0,0.0,0.0|WPos:0.0,0.0,0.0|S:0,0,100,0,25,25,0,0,0,0|T:1,0,0>",
+                        b"<Idle|MPos:-100.0,-100.0,-20.0|WPos:0.0,0.0,0.0|S:0,0,100,0,25,25,0,0,0,0|T:1,0,0>",
                     )
                 )
                 while not stop_evt.is_set():
@@ -6893,7 +6947,7 @@ def test_z1_async_upload_progress_cancel_and_bidirectional_displays():
                             conn.sendall(
                                 build_frame(
                                     PTYPE_STATUS_RES,
-                                    b"<Idle|MPos:0.0,0.0,0.0|WPos:0.0,0.0,0.0|S:0,0,100,0,25,25,0,0,0,0|T:1,0,0>",
+                                    b"<Idle|MPos:-100.0,-100.0,-20.0|WPos:0.0,0.0,0.0|S:0,0,100,0,25,25,0,0,0,0|T:1,0,0>",
                                 )
                             )
                         elif frm.ptype == PTYPE_CTRL_MULTI:
@@ -7215,7 +7269,688 @@ def test_t0_wireless_probe_tool_change_not_mislabeled_as_first_tool():
     assert digest.effective_target_tool == 0
 
 
+def test_quick_move_m496_protocol_service_router_and_ws(tmp_path):
+    """
+    Verify Makera Z1 M496.x Quick Move presets end-to-end:
+      1. Exact 0xA2 (`PTYPE_CTRL_MULTI`) framing with NO trailing \\r/\\n for all 4 presets
+         (`clearance` -> M496.1, `work_origin` -> M496.2, `anchor1` -> M496.3, `anchor2` -> M496.4).
+      2. Demo mode HTTP `/api/monitor/machine-action`: allowed when Idle or Hold/Paused, blocked
+         while actively running (HTTP 409), invalid target rejected (HTTP 400).
+      3. Live TCP mode: sends exact M496.x frames when Idle or Hold/Pause with spindle stopped,
+         blocks when spindle >= 10 RPM or actively cutting.
+      4. WebSocket `/api/monitor/ws` forwards `{"action": "quick_move", "target": "..."}`.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from z1_monitor.core.protocol import (
+        FrameStreamDecoder,
+        PTYPE_CTRL_MULTI,
+        Z1Telemetry,
+        build_quick_move_frame,
+        normalize_quick_move_target,
+    )
+    from z1_monitor.router import create_monitor_router
+    from z1_monitor.core.service import MonitorService
+
+    expected = {
+        "clearance": b"M496.1",
+        "work_origin": b"M496.2",
+        "anchor1": b"M496.3",
+        "anchor2": b"M496.4",
+    }
+    for target, gcode_bytes in expected.items():
+        canon, gcode_str = normalize_quick_move_target(target)
+        assert canon == target
+        assert gcode_str.encode("ascii") == gcode_bytes
+        raw_frame = build_quick_move_frame(target)
+        decoded = FrameStreamDecoder().feed(raw_frame)
+        assert len(decoded) == 1
+        assert decoded[0].ptype == PTYPE_CTRL_MULTI
+        assert decoded[0].payload == gcode_bytes
+        assert not decoded[0].payload.endswith((b"\r", b"\n"))
+
+    assert normalize_quick_move_target("M496.1") == ("clearance", "M496.1")
+    assert normalize_quick_move_target("work-origin") == ("work_origin", "M496.2")
+    assert normalize_quick_move_target("anchor_1") == ("anchor1", "M496.3")
+    assert normalize_quick_move_target("anchor-2") == ("anchor2", "M496.4")
+    with pytest.raises(ValueError):
+        normalize_quick_move_target("home")
+
+    svc = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "qm_uploads",
+        enable_subnet_broadcast=False,
+    )
+    app = FastAPI()
+    app.include_router(create_monitor_router(svc))
+    client = TestClient(app)
+
+    # Demo mode: running -> blocked (409), paused/hold -> allowed (200), invalid target -> 400
+    svc.start_demo(speed_mult=1.0)
+    r_run = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": "clearance"})
+    assert r_run.status_code == 409
+
+    r_hold = client.post("/api/monitor/machine-action", json={"action": "hold"})
+    assert r_hold.status_code == 200
+    for target, gcode_bytes in expected.items():
+        r_ok = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": target})
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["ok"] is True
+        assert body["action"] == "quick_move"
+        assert body["target"] == target
+        assert body["gcode"] == gcode_bytes.decode("ascii")
+
+    r_bad = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": "bogus"})
+    assert r_bad.status_code == 400
+
+    # WebSocket quick_move in paused demo mode
+    with client.websocket_connect("/api/monitor/ws") as ws:
+        _ = ws.receive_json()
+        ws.send_json({"action": "quick_move", "target": "work_origin"})
+        reply = ws.receive_json()
+        assert reply.get("ok") is not False
+
+    svc.stop_demo()
+
+    # Live TCP mode verification (captured packets)
+    sent_frames: list[bytes] = []
+    svc._live_mode = True
+    svc.tcp_client.connected = True
+    svc.tcp_client._send_packet = lambda pkt: (sent_frames.append(pkt) or True)  # type: ignore[method-assign]
+    svc.tcp_client.wake_poll = lambda: None  # type: ignore[method-assign]
+
+    # Allowed in Hold/Pause even with an active SD job as long as spindle is stopped
+    svc._live_sd_filename = "coin_job.nc"
+    svc._live_telem = Z1Telemetry(state="Pause", raw_state="Pause", rpm=0.0, file_pct=42.0)
+    r_live = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": "clearance"})
+    assert r_live.status_code == 200
+    assert r_live.json()["gcode"] == "M496.1"
+    assert len(sent_frames) == 1
+    fr = FrameStreamDecoder().feed(sent_frames[-1])[0]
+    assert fr.ptype == PTYPE_CTRL_MULTI and fr.payload == b"M496.1"
+
+    # Blocked while spindle spinning >= 10 RPM even in Pause
+    svc._live_telem = Z1Telemetry(state="Pause", raw_state="Pause", rpm=12000.0, file_pct=42.0)
+    r_spin = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": "anchor1"})
+    assert r_spin.status_code == 409
+
+    # Allowed in Idle with no active job
+    svc._live_sd_filename = ""
+    svc._live_telem = Z1Telemetry(state="Idle", raw_state="Idle", rpm=0.0, file_pct=0.0)
+    r_idle = client.post("/api/monitor/machine-action", json={"action": "quick_move", "target": "anchor2"})
+    assert r_idle.status_code == 200
+    fr2 = FrameStreamDecoder().feed(sent_frames[-1])[0]
+    assert fr2.ptype == PTYPE_CTRL_MULTI and fr2.payload == b"M496.4"
 
 
+def test_firmware_version_handshake_and_mismatch_warnings(tmp_path):
+    """
+    Verify bidirectional companion firmware version reporting and mismatch detection:
+      1. All ESP32 firmware sources match `EXPECTED_FIRMWARE_VERSION`.
+      2. Legacy Xteink requests (`X-Z1-UI: 0` with no `X-Z1-FW-Version`) trigger `X-Z1-FW-Mismatch: 1`,
+         record a mismatched companion client in `/api/monitor/status`, and paint the `FW OUTDATED`
+         strip on the server-rendered Control view.
+      3. Matching requests (`X-Z1-FW-Version: <expected>`) clear the mismatch flag (`X-Z1-FW-Mismatch: 0`).
+      4. `/api/monitor/summary` includes `"fw"` and stays strictly `< 1200` bytes.
+    """
+    from pathlib import Path
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from z1_monitor.core.firmware_version import get_expected_firmware_version
+    from z1_monitor.core.models import EXPECTED_FIRMWARE_VERSION
+    from z1_monitor.core.service import MonitorService
+    from z1_monitor.router import create_monitor_router
+
+    expected_xteink_fw = get_expected_firmware_version("x4pro")
+    expected_touch7_fw = get_expected_firmware_version("touch7")
+    expected_pendant_fw = get_expected_firmware_version("pendant")
+    repo_root = Path(__file__).resolve().parents[1]
+    assert 'kFirmwareVersion = Z1_FW_VERSION;' in (
+        repo_root / "devices/xteink_firmware/src/main.cpp"
+    ).read_text(encoding="utf-8")
+    assert f'#define Z1_FW_VERSION "{expected_xteink_fw}"' in (
+        repo_root / "devices/xteink_firmware/src/fw_version_gen.h"
+    ).read_text(encoding="utf-8")
+    assert 'kFirmwareVersion = Z1_FW_VERSION;' in (
+        repo_root / "devices/esp32_touch_7/src/z1_client.h"
+    ).read_text(encoding="utf-8")
+    assert f'#define Z1_FW_VERSION "{expected_touch7_fw}"' in (
+        repo_root / "devices/esp32_touch_7/src/fw_version_gen.h"
+    ).read_text(encoding="utf-8")
+    assert 'http.addHeader("X-Z1-FW-Version", Z1_FW_VERSION);' in (
+        repo_root / "devices/esp32_pendant/src/main.cpp"
+    ).read_text(encoding="utf-8")
+    assert f'#define Z1_FW_VERSION "{expected_pendant_fw}"' in (
+        repo_root / "devices/esp32_pendant/src/fw_version_gen.h"
+    ).read_text(encoding="utf-8")
+
+    svc = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "fw_uploads",
+        enable_subnet_broadcast=False,
+    )
+    app = FastAPI()
+    app.include_router(create_monitor_router(svc))
+    client = TestClient(app)
+
+    # 1. Legacy Xteink polling /api/monitor/eink.bin without X-Z1-FW-Version
+    r_leg = client.get("/api/monitor/eink.bin?view=control", headers={"X-Z1-UI": "0"})
+    assert r_leg.status_code == 200
+    assert r_leg.headers.get("x-z1-expected-fw") == expected_xteink_fw
+    assert r_leg.headers.get("x-z1-fw-mismatch") == "1"
+    assert r_leg.headers.get("x-z1-jog-ok") == "0"
+    assert r_leg.headers.get("x-z1-jog-reason") == "OFFLINE"
+
+    st_leg = client.get("/api/monitor/status").json()
+    assert st_leg["expected_firmware_version"] == EXPECTED_FIRMWARE_VERSION
+    assert any(c["device"] == "xteink" and c["fw_version"] == "legacy" and c["mismatch"] for c in st_leg["companion_clients"])
+
+    # 2. Up-to-date Xteink polling with X-Z1-FW-Version + X-Z1-Device
+    r_cur = client.get(
+        "/api/monitor/eink.bin?view=control",
+        headers={
+            "X-Z1-UI": "0",
+            "X-Z1-FW-Version": expected_xteink_fw,
+            "X-Z1-Device": "x4pro",
+        },
+    )
+    assert r_cur.status_code == 200
+    assert r_cur.headers.get("x-z1-fw-mismatch") == "0"
+    # Legacy control frame had FW OUTDATED strip -> bytes differ from up-to-date frame
+    assert r_cur.content != r_leg.content
+    # Upgrading from legacy ("xteink") to versioned ("x4pro") at the same IP evicts the stale legacy entry
+    st_cur = client.get("/api/monitor/status").json()
+    assert not any(c["mismatch"] for c in st_cur["companion_clients"])
+    assert any(c["device"] == "x4pro" and c["fw_version"] == expected_xteink_fw for c in st_cur["companion_clients"])
+
+    # 3. Stale Waveshare 7" polling /api/monitor/summary
+    r_sum_old = client.get(
+        "/api/monitor/summary",
+        headers={"X-Z1-UI": "0", "X-Z1-FW-Version": "1.0.0", "X-Z1-Device": "touch7"},
+    )
+    assert r_sum_old.status_code == 200
+    assert r_sum_old.headers.get("x-z1-fw-mismatch") == "1"
+    assert len(r_sum_old.content) < 1200
+    assert r_sum_old.json()["fw"] == expected_touch7_fw
+
+    # 4. Up-to-date Waveshare 7" clears mismatch
+    r_sum_ok = client.get(
+        "/api/monitor/summary",
+        headers={"X-Z1-UI": "0", "X-Z1-FW-Version": expected_touch7_fw, "X-Z1-Device": "touch7"},
+    )
+    assert r_sum_ok.status_code == 200
+    assert r_sum_ok.headers.get("x-z1-fw-mismatch") == "0"
 
 
+def test_firmware_content_hash_auto_version_bump(tmp_path: Path):
+    """Verify firmware content-hash auto-versioning mirrors CrossPoint plugin sync."""
+    from z1_monitor.core.firmware_version import sync_firmware_version
+
+    fw_dir = tmp_path / "mock_fw"
+    (fw_dir / "src").mkdir(parents=True)
+    (fw_dir / "platformio.ini").write_text("[env:test]\n", encoding="utf-8")
+    main_cpp = fw_dir / "src" / "main.cpp"
+    main_cpp.write_text('#include "fw_version_gen.h"\nint x = 1;\n', encoding="utf-8")
+
+    # 1. Initial seed -> writes baseline version without bumping
+    r1 = sync_firmware_version(fw_dir, default_version="1.2.0")
+    assert r1["bumped"] is False
+    assert r1["version"] == "1.2.0"
+    gen_h = fw_dir / "src" / "fw_version_gen.h"
+    assert '#define Z1_FW_VERSION "1.2.0"' in gen_h.read_text(encoding="utf-8")
+
+    # 2. Unchanged sources -> pure no-op (does not bump, does not touch header mtime)
+    mtime_before = gen_h.stat().st_mtime_ns
+    r2 = sync_firmware_version(fw_dir, default_version="1.2.0")
+    assert r2["bumped"] is False
+    assert r2["version"] == "1.2.0"
+    assert gen_h.stat().st_mtime_ns == mtime_before
+
+    # 3. Edit source file -> auto-increments patch version 1.2.0 -> 1.2.1 & updates header
+    main_cpp.write_text('#include "fw_version_gen.h"\nint x = 2;\n', encoding="utf-8")
+    r3 = sync_firmware_version(fw_dir, default_version="1.2.0")
+    assert r3["bumped"] is True
+    assert r3["previous_version"] == "1.2.0"
+    assert r3["version"] == "1.2.1"
+    assert '#define Z1_FW_VERSION "1.2.1"' in gen_h.read_text(encoding="utf-8")
+    assert r3["content_sha256"] != r1["content_sha256"]
+
+    # 4. Subsequent sync with no further edits -> no-op at 1.2.1
+    r4 = sync_firmware_version(fw_dir, default_version="1.2.0")
+    assert r4["bumped"] is False
+    assert r4["version"] == "1.2.1"
+
+
+def test_xteink_eink_countdown_headers_and_battery_power_management(tmp_path: Path):
+    """Verify /api/monitor/eink.bin countdown/job-active headers and Xteink battery-saving firmware invariants."""
+    from fastapi.testclient import TestClient
+
+    from z1_monitor.app import create_app
+    from z1_monitor.core.service import MonitorService
+
+    svc = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "xteink_uploads",
+        enable_subnet_broadcast=False,
+    )
+    app = create_app(service=svc, enable_displays=True)
+    client = TestClient(app)
+
+    # 1. Disconnected/idle: X-Z1-Job-Active=0 and X-Z1-Remain-Sec=-1
+    r_idle = client.get("/api/monitor/eink.bin?view=overview", headers={"X-Z1-UI": "0"})
+    assert r_idle.status_code == 200
+    assert r_idle.headers.get("x-z1-job-active") == "0"
+    assert r_idle.headers.get("x-z1-remain-sec") == "-1"
+    assert r_idle.headers.get("x-z1-tc-has") == "0"
+    assert r_idle.headers.get("x-z1-sd-transfer") == "0"
+
+    # 2. Active Demo Run at 20%: exposes positive remaining time, tool-change ETA, and job-active=1
+    assert client.post("/api/monitor/demo", json={"action": "start", "speed_mult": 1.0}).status_code == 200
+    assert client.post("/api/monitor/demo", json={"action": "seek_pct", "pct": 20.0}).status_code == 200
+
+    r_run = client.get("/api/monitor/eink.bin?view=overview", headers={"X-Z1-UI": "0"})
+    assert r_run.status_code == 200
+    assert r_run.headers.get("x-z1-job-active") == "1"
+    assert int(r_run.headers.get("x-z1-remain-sec", "-1")) > 0
+    assert int(r_run.headers.get("x-z1-pct", "0")) >= 15
+    assert r_run.headers.get("x-z1-job-name")
+    assert r_run.headers.get("x-z1-tc-has") == "1"
+    assert int(r_run.headers.get("x-z1-tc-eta-sec", "-1")) > 0
+
+    # 3. Verify Xteink firmware sources enforce the battery-saving & offline-sleep invariants
+    repo_root = Path(__file__).resolve().parents[1]
+    fw_dir = repo_root / "devices" / "xteink_firmware"
+    cfg_hdr = (fw_dir / "src/config_store.h").read_text(encoding="utf-8")
+    in_hdr = (fw_dir / "src/input_xteink.h").read_text(encoding="utf-8")
+    web_hdr = (fw_dir / "src/web_config.h").read_text(encoding="utf-8")
+    main_cpp = (fw_dir / "src/main.cpp").read_text(encoding="utf-8")
+
+    assert "kMinPollSec = 10;" in cfg_hdr
+    assert "kMaxPollSec = 28800;" in cfg_hdr
+    assert "kDefaultScreenRefreshSec = 60;" in cfg_hdr
+    assert "kDefaultIdleSleepMin = 120;" in cfg_hdr
+    assert "pollPowerHoldNow" in in_hdr
+    assert "enterLightSleepSlice" in in_hdr
+    assert "esp_sleep_enable_timer_wakeup" in in_hdr
+    assert "poll_mode" in web_hdr and "screen_refresh_sec" in web_hdr and "poll_dyn_div" in web_hdr
+    assert "stampLocalCountdownInPlace" in main_cpp
+    assert "enterTimedDeepSleepCycle" in main_cpp
+    assert "triggerImmediateLiveRefresh" in main_cpp
+    assert "g_consecNetFails >= 2" in main_cpp
+    assert 'stampHeaderStatusPill(cv, "SLEEP")' in main_cpp
+
+
+def test_post_action_fast_poll_burst_and_jog_ok_udp_push(tmp_path: Path):
+    """Verify server accelerates Z1 TCP polling after actions (including abort) and pushes jog_ok transitions."""
+    import time as _time
+    from z1_monitor.core.service import MonitorService, _BigChangeDigest
+
+    svc = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "burst_uploads",
+        enable_subnet_broadcast=False,
+    )
+    woke_calls = []
+
+    class _FakeTcp:
+        def __init__(self, real_tracker):
+            self.connected = True
+            self.tracker = real_tracker
+            self.sent_actions = []
+
+        def send_realtime_control(self, act: str) -> bool:
+            self.sent_actions.append(act)
+            return True
+
+        def wake_poll(self) -> None:
+            woke_calls.append(_time.monotonic())
+
+    fake_tcp = _FakeTcp(svc.tcp_client.tracker)
+    svc.tcp_client = fake_tcp  # type: ignore[assignment]
+    svc._live_mode = True
+    svc._live_telem.state = "Run"
+
+    # 1. Abort triggers wake_poll() AND enters the 0.75s fast-poll burst window
+    res = svc.machine_action("abort")
+    assert res["ok"] is True
+    assert "abort" in fake_tcp.sent_actions
+    assert len(woke_calls) == 1
+    with svc._lock:
+        poll_sec, _ = svc._refresh_poll_cadence_locked()
+        assert poll_sec == MonitorService.ACTION_BURST_POLL_SEC
+        # Once the 8s burst window expires, cadence returns to calm background polling
+        poll_after, _ = svc._refresh_poll_cadence_locked(
+            now_mono=svc._action_fast_poll_until_mono + 1.0
+        )
+        assert poll_after >= MonitorService.INTERACTIVE_POLL_SEC
+
+    # 2. Spindle spindown flipping jog_ok False -> True while already Idle emits a state_change push
+    d_spinning = _BigChangeDigest(
+        mode="live", connected=True, state="Idle", state_low="idle",
+        active_tool=1, raw_target_tool=-1, waiting_tool=False, next_tool_number=-1,
+        active_job_key="", job_loaded=False, job_filename_key="", active_job_reload_gen=0,
+        feed_ov_int=100, spindle_ov_int=100, overall_pct=0.0, file_pct=0.0,
+        job_label="", jog_ok=False,
+    )
+    d_stopped = _BigChangeDigest(
+        mode="live", connected=True, state="Idle", state_low="idle",
+        active_tool=1, raw_target_tool=-1, waiting_tool=False, next_tool_number=-1,
+        active_job_key="", job_loaded=False, job_filename_key="", active_job_reload_gen=0,
+        feed_ov_int=100, spindle_ov_int=100, overall_pct=0.0, file_pct=0.0,
+        job_label="", jog_ok=True,
+    )
+    assert MonitorService._classify_big_change(d_spinning, d_stopped) == "state_change"
+    assert MonitorService._classify_big_change(d_stopped, d_stopped) is None
+
+
+def test_scheduled_pause_after_operation_lifecycle_and_displays(tmp_path: Path):
+    """
+    End-to-end verification of Scheduled Pause After Operation:
+      1. Eligibility rules: active/upcoming non-final ops NOT followed by a tool change are eligible;
+         completed ops, ops before a tool change, and the final op are ineligible (HTTP 409).
+      2. Multi-op arming, demo auto-triggering Hold at seg.end_line (preserving later armed ops),
+         and auto-clearing triggered_now on resume.
+      3. Live TCP mode: 0.5s boundary fast-poll cadence within 20s, automatic `suspend` dispatch at
+         seg.end_line, and clearing all armed pauses on job switch / abort.
+      4. Compact `/api/monitor/summary` stays < 1200 B even with scheduled-pause fields active,
+         and `/api/monitor/eink.bin` exposes X-Z1-Sp-* headers and renders armed/triggered views.
+    """
+    import time as _time
+    from fastapi.testclient import TestClient
+
+    from z1_monitor.app import create_app
+    from z1_monitor.core.protocol import PoliteCoexistenceTracker, Z1Telemetry
+    from z1_monitor.core.service import MonitorService
+
+    svc = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "sp_uploads",
+        enable_subnet_broadcast=False,
+    )
+    app = create_app(service=svc, enable_displays=True)
+    client = TestClient(app)
+
+    # 1. Built-in 4-op demo job: Op 0 (T1) -> Op 1 (T1, no swap) -> Op 2 (T2 swap) -> Op 3 (T3 swap)
+    assert client.post("/api/monitor/demo", json={"action": "start", "speed_mult": 1.0}).status_code == 200
+    st0 = client.get("/api/monitor/status").json()
+    segs0 = st0["segments"]
+    assert len(segs0) == 4
+    assert segs0[0]["pause_after_eligible"] is True
+    assert segs0[1]["pause_after_eligible"] is False  # followed by T2 tool change
+    assert segs0[2]["pause_after_eligible"] is False  # followed by T3 tool change
+    assert segs0[3]["pause_after_eligible"] is False  # final op
+    assert st0["scheduled_pause"]["current_op_eligible"] is True
+    assert st0["scheduled_pause"]["current_op_armed"] is False
+
+    # Rejecting ineligible op returns HTTP 409
+    r_bad = client.post("/api/monitor/scheduled-pause", json={"segment_index": 1, "enabled": True})
+    assert r_bad.status_code == 409
+    r_last = client.post("/api/monitor/scheduled-pause", json={"segment_index": 3, "enabled": True})
+    assert r_last.status_code == 409
+
+    # 2. Register a custom 4-op same-tool job so multiple ops (0, 1, 2) are eligible simultaneously
+    nc_lines = [
+        ";@MKR|BEGIN",
+        ";@MKR|TOOL|number=1|name=3.175mm Flat Endmill",
+        ";@MKR|TOOLPATH|number=1|tool_number=1|name=Face Top",
+        ";@MKR|TOOLPATH|number=2|tool_number=1|name=Inner Pocket",
+        ";@MKR|TOOLPATH|number=3|tool_number=1|name=Outer Contour",
+        ";@MKR|TOOLPATH|number=4|tool_number=1|name=Edge Chamfer",
+        ";@MKR|END",
+        "G90 G21",
+        ";@MKR|TOOLPATH_START|toolpath_number=1",
+        "T1 M6",
+        "S12000 M3",
+        "G0 X0 Y0 Z5",
+        "G1 X30 Y0 F180",
+        "G1 X0 Y10 F180",
+        "G0 Z5",
+        ";@MKR|TOOLPATH_START|toolpath_number=2",
+        "G1 X30 Y10 F180",
+        "G1 X0 Y20 F180",
+        "G0 Z5",
+        ";@MKR|TOOLPATH_START|toolpath_number=3",
+        "G1 X30 Y20 F180",
+        "G1 X0 Y30 F180",
+        "G0 Z5",
+        ";@MKR|TOOLPATH_START|toolpath_number=4",
+        "G1 X30 Y30 F180",
+        "G0 Z5",
+        "M5",
+        "M2",
+    ]
+    svc.register_gcode("multi_same_tool.nc", "\n".join(nc_lines) + "\n", source="upload", select=True, persist=False)
+    assert client.post("/api/monitor/demo", json={"action": "start", "speed_mult": 0.01}).status_code == 200
+
+    # Arm pauses after Op 0 (via toggle_current) AND Op 2 (explicit segment_index)
+    r_tog = client.post("/api/monitor/machine-action", json={"action": "toggle_pause_after_current"})
+    assert r_tog.status_code == 200
+    assert r_tog.json()["scheduled_pause"]["armed_segments"] == [0]
+    assert r_tog.json()["scheduled_pause"]["current_op_armed"] is True
+
+    r_arm2 = client.post("/api/monitor/scheduled-pause", json={"segment_index": 2, "enabled": True})
+    assert r_arm2.status_code == 200
+    sp_armed = r_arm2.json()["scheduled_pause"]
+    assert sp_armed["armed_segments"] == [0, 2]
+    assert sp_armed["has_upcoming"] is True
+    assert sp_armed["next_segment_index"] == 0
+    assert sp_armed["next_segment_name"] == "Face Top"
+    assert sp_armed["next_op_after_pause"] == "Inner Pocket"
+    assert sp_armed["eta_sec"] > 0
+
+    # Summary JSON includes sp_* fields AND remains strictly < 1200 bytes (even spaced)
+    sum_resp = client.get("/api/monitor/summary")
+    assert sum_resp.status_code == 200
+    sum_doc = sum_resp.json()
+    assert len(json.dumps(sum_doc).encode("utf-8")) < 1200
+    assert sum_doc["sp_has"] is True
+    assert sum_doc["sp_cur"] is True
+    assert sum_doc["sp_cur_ok"] is True
+    assert sum_doc["sp_seg"] == 0
+    assert sum_doc["ops"][0].get("pa") is True
+    assert sum_doc["ops"][2].get("pa") is True
+
+    # E-Ink headers and renders expose armed scheduled pause
+    eink_armed = client.get("/api/monitor/eink.bin?view=overview", headers={"X-Z1-UI": "0"})
+    assert eink_armed.status_code == 200 and len(eink_armed.content) == 48000
+    assert eink_armed.headers.get("x-z1-sp-has") == "1"
+    assert int(eink_armed.headers.get("x-z1-sp-eta-sec", "-1")) > 0
+    assert eink_armed.headers.get("x-z1-sp-cur") == "1"
+    assert eink_armed.headers.get("x-z1-sp-cur-ok") == "1"
+    for v in ("clock", "ops", "control"):
+        rv = client.get(f"/api/monitor/eink.bin?view={v}", headers={"X-Z1-UI": "0"})
+        assert rv.status_code == 200 and len(rv.content) == 48000
+
+    # Advance demo past Op 0 end -> automatically pauses into Hold, disarms Op 0, keeps Op 2 armed!
+    with svc._lock:
+        svc._demo_speed_mult = 50.0
+        svc._advance_demo_locked(svc._demo_last_tick_mono + 2.0)
+    st_trig = client.get("/api/monitor/status").json()
+    assert st_trig["machine"]["state"] == "Hold"
+    assert st_trig["scheduled_pause"]["triggered_now"] is True
+    assert st_trig["scheduled_pause"]["triggered_segment_index"] == 0
+    assert st_trig["scheduled_pause"]["triggered_segment_name"] == "Face Top"
+    assert st_trig["scheduled_pause"]["armed_segments"] == [2]
+
+    eink_trig = client.get("/api/monitor/eink.bin?view=overview", headers={"X-Z1-UI": "0"})
+    assert eink_trig.status_code == 200 and eink_trig.headers.get("x-z1-sp-wait") == "1"
+    assert eink_trig.content != eink_armed.content
+
+    # Resuming clears triggered_now while keeping Op 2 armed
+    r_res = client.post("/api/monitor/machine-action", json={"action": "resume"})
+    assert r_res.status_code == 200
+    assert r_res.json()["scheduled_pause"]["triggered_now"] is False
+    assert r_res.json()["scheduled_pause"]["armed_segments"] == [2]
+
+    # 3. Live TCP mode: 0.5s boundary fast-poll + automatic suspend at seg.end_line + clear on abort
+    svc.stop_demo()
+    sent_actions: list[str] = []
+
+    class _FakeTcp:
+        def __init__(self, real_tracker):
+            self.connected = True
+            self.host = "192.168.1.50"
+            self.port = 2222
+            self.auto_reconnect = True
+            self.last_frame_rx_mono = _time.monotonic()
+            self.last_error = None
+            self.tracker = real_tracker
+
+        def send_realtime_control(self, act: str) -> bool:
+            sent_actions.append(act)
+            return True
+
+        def wake_poll(self) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            self.connected = False
+
+    fake_tcp = _FakeTcp(PoliteCoexistenceTracker())
+    svc.tcp_client = fake_tcp  # type: ignore[assignment]
+    svc._live_mode = True
+    svc._live_sd_filename = "multi_same_tool.nc"
+    svc.select_job("multi_same_tool.nc")
+
+    entry = svc._jobs[svc._norm_key("multi_same_tool.nc")]
+    seg0 = entry.timeline.segments[0]
+    svc._live_telem = Z1Telemetry(
+        state="Run",
+        raw_state="Run",
+        has_p_field=True,
+        played_lines=max(1, seg0.end_line - 2),
+        file_pct=20.0,
+        feed_override_pct=100.0,
+    )
+
+    # Arm pause after Op 0 in live mode -> within 20s window, poll interval tightens to 0.5s
+    r_live_arm = client.post("/api/monitor/scheduled-pause", json={"segment_index": 0, "enabled": True})
+    assert r_live_arm.status_code == 200
+    with svc._lock:
+        poll_near, _ = svc._refresh_poll_cadence_locked()
+        assert poll_near == MonitorService.SCHEDULED_PAUSE_NEAR_POLL_SEC
+
+    # Telemetry reaches seg0.end_line -> immediately dispatches `suspend`!
+    telem_end = Z1Telemetry(
+        state="Run",
+        raw_state="Run",
+        has_p_field=True,
+        played_lines=seg0.end_line,
+        file_pct=28.0,
+        feed_override_pct=100.0,
+    )
+    svc._on_live_telemetry(telem_end, fake_tcp.tracker)
+    assert "suspend" in sent_actions
+    st_live_trig = client.get("/api/monitor/status").json()
+    assert st_live_trig["scheduled_pause"]["triggered_now"] is True
+    assert st_live_trig["scheduled_pause"]["armed_segments"] == []
+
+    # Machine transitions to Hold -> triggered_now stays active until resumed
+    telem_hold = Z1Telemetry(state="Hold", raw_state="Hold", has_p_field=True, played_lines=seg0.end_line, file_pct=28.0)
+    svc._on_live_telemetry(telem_hold, fake_tcp.tracker)
+    assert client.get("/api/monitor/status").json()["scheduled_pause"]["triggered_now"] is True
+
+    # Machine resumes Run -> triggered_now clears automatically
+    telem_run2 = Z1Telemetry(state="Run", raw_state="Run", has_p_field=True, played_lines=seg0.end_line + 1, file_pct=30.0)
+    svc._on_live_telemetry(telem_run2, fake_tcp.tracker)
+    assert client.get("/api/monitor/status").json()["scheduled_pause"]["triggered_now"] is False
+
+    # Arm Op 2, then Abort -> clears all armed pauses
+    assert client.post("/api/monitor/scheduled-pause", json={"segment_index": 2, "enabled": True}).status_code == 200
+    assert client.post("/api/monitor/machine-action", json={"action": "abort"}).status_code == 200
+    assert client.get("/api/monitor/status").json()["scheduled_pause"]["armed_segments"] == []
+
+
+def test_cold_start_no_default_demo_job_persisted_job_reloads_on_match_and_sse_events(tmp_path: Path):
+    """
+    Verify cold-start behavior & SSE live push:
+      1. Fresh MonitorService has NO job loaded by default (`job.loaded is False`, not the demo medallion).
+      2. Starting Demo mode selects the built-in medallion job; stopping Demo clears it back to unloaded.
+      3. Real persisted `.nc` jobs survive a cold restart in `<cache_dir>/cached_jobs/` without being
+         auto-selected while idle, and immediately re-pair when live Z1 telemetry reports the same SD file.
+      4. `GET /api/monitor/events?max_events=1` streams `text/event-stream` compact summary JSON.
+    """
+    from fastapi.testclient import TestClient
+
+    from z1_monitor.app import create_app
+    from z1_monitor.core.protocol import PoliteCoexistenceTracker, Z1Telemetry
+    from z1_monitor.core.service import MonitorService
+
+    persist_json = tmp_path / "cache" / "monitor_connection.json"
+    svc1 = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "u1",
+        persistence_path=persist_json,
+        auto_sd_download=False,
+        enable_subnet_broadcast=False,
+    )
+    try:
+        # 1. Cold start -> no job loaded by default
+        st_init = svc1.get_status()
+        assert st_init["job"]["loaded"] is False
+        assert st_init["job"]["filename"] is None
+
+        # 2. Demo start loads built-in medallion; demo stop returns cleanly to unloaded
+        svc1.start_demo(speed_mult=1.0)
+        assert svc1.get_status()["job"]["loaded"] is True
+        assert svc1.get_status()["job"]["filename"] == "coincam_demo_medallion_40mm.nc"
+        svc1.stop_demo()
+        assert svc1.get_status()["job"]["loaded"] is False
+
+        # 3. Load a real job -> persisted into `<cache_dir>/cached_jobs/`
+        real_nc = (
+            ";@MKR|BEGIN\n"
+            ";@MKR|TOOL|number=1|name=3.175mm Flat Endmill\n"
+            ";@MKR|TOOLPATH|number=1|tool_number=1|name=Face Eagle\n"
+            ";@MKR|END\n"
+            "G90 G21\nT1 M6\nS12000 M3\nG1 X20 Y0 F300\nG0 Z5\nM5\nM2\n"
+        )
+        svc1.register_gcode("eagle_obverse.nc", real_nc, source="upload", select=True, persist=True)
+        assert svc1.get_status()["job"]["loaded"] is True
+        assert (tmp_path / "cache" / "cached_jobs" / "eagle_obverse.nc").is_file()
+    finally:
+        svc1.shutdown()
+
+    # 4. Cold-start a fresh MonitorService using the same persistence file (simulating server restart)
+    svc2 = MonitorService(
+        start_discovery=False,
+        uploads_dir=tmp_path / "u2",
+        persistence_path=persist_json,
+        auto_sd_download=False,
+        enable_subnet_broadcast=False,
+    )
+    try:
+        # Still NO job loaded by default until CNC confirms it is running the same file
+        st_cold = svc2.get_status()
+        assert st_cold["job"]["loaded"] is False
+        assert st_cold["job"]["filename"] is None
+
+        # Simulate Z1 reporting active SD file `eagle_obverse.nc` -> instant reload from cache!
+        svc2._live_mode = True
+        svc2.tcp_client.connected = True
+        svc2._live_sd_filename = "eagle_obverse.nc"
+        svc2._on_live_telemetry(
+            Z1Telemetry(state="Run", raw_state="Run", has_p_field=True, played_lines=3, file_pct=25.0),
+            PoliteCoexistenceTracker(),
+        )
+        st_paired = svc2.get_status()
+        assert st_paired["job"]["loaded"] is True
+        assert st_paired["job"]["filename"] == "eagle_obverse.nc"
+
+        # 5. SSE `/api/monitor/events` pushes valid compact summary JSON immediately
+        client = TestClient(create_app(service=svc2, enable_displays=False))
+        r_sse = client.get("/api/monitor/events?max_events=1", headers={"X-Z1-Device": "android"})
+        assert r_sse.status_code == 200
+        assert "text/event-stream" in (r_sse.headers.get("content-type") or "")
+        data_lines = [ln[5:].strip() for ln in r_sse.text.splitlines() if ln.startswith("data:")]
+        assert len(data_lines) == 1
+        sse_doc = json.loads(data_lines[0])
+        assert sse_doc["m"] is True
+        assert sse_doc["st"] == "Run"
+        assert "eagle" in sse_doc["job"].lower()
+        assert len(data_lines[0].encode("utf-8")) < 1200
+    finally:
+        svc2.shutdown()

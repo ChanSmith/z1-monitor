@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp monochrome CNC endmill / Z1 monogram icon for Android status bar -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M4,4h16v3.2L10.2,16.8H20V20H4v-3.2L13.8,7.2H4V4z" />
+</vector>

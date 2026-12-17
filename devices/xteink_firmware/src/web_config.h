@@ -376,14 +376,32 @@ class Manager {
     html += "\" placeholder=\"http://192.168.1.100:8421\">";
     html += "<div class=\"hint\">PC running Z1 Monitor (default port 8421).</div>";
 
-    const uint32_t curPollSec = std::max<uint32_t>(5, (prefs_->pollMs + 500UL) / 1000UL);
-    html += "<label for=\"poll_sec\">Poll Rate</label><select id=\"poll_sec\" name=\"poll_sec\">";
-    static constexpr uint32_t kPollOpts[] = {5, 10, 15, 20, 30, 60, 120, 300};
+    html += "<div class=\"row\"><div><label for=\"poll_mode\">Poll Mode</label>"
+            "<select id=\"poll_mode\" name=\"poll_mode\">";
+    detail::appendOption(html, "0", "Fixed Interval", !prefs_->pollDynamic);
+    detail::appendOption(html, "1", "Dynamic (% Remaining)", prefs_->pollDynamic);
+    html += "</select></div><div><label for=\"poll_dyn_div\">Dynamic Fraction</label>"
+            "<select id=\"poll_dyn_div\" name=\"poll_dyn_div\">";
+    static constexpr uint8_t kDynDivOpts[] = {2, 3, 4, 5, 10};
+    static const char* const kDynDivLbls[] = {
+        "1/2 (50% remaining)", "1/3 (33% remaining)", "1/4 (25% remaining)",
+        "1/5 (20% remaining)", "1/10 (10% remaining)"};
+    for (size_t i = 0; i < 5; ++i) {
+      char vbuf[12];
+      std::snprintf(vbuf, sizeof(vbuf), "%u", static_cast<unsigned>(kDynDivOpts[i]));
+      detail::appendOption(html, vbuf, kDynDivLbls[i], prefs_->pollDynDiv == kDynDivOpts[i]);
+    }
+    html += "</select></div></div>";
+
+    const uint32_t curPollSec = std::max<uint32_t>(10, (prefs_->pollMs + 500UL) / 1000UL);
+    html += "<div class=\"row\"><div><label for=\"poll_sec\">Fixed Poll Rate</label>"
+            "<select id=\"poll_sec\" name=\"poll_sec\">";
+    static constexpr uint32_t kPollOpts[] = {10, 30, 60, 300, 600, 1800, 3600, 7200, 14400, 28800};
     static const char* const kPollLbls[] = {
-        "5 seconds", "10 seconds", "15 seconds", "20 seconds",
-        "30 seconds (Default)", "60 seconds (1 min)", "120 seconds (2 min)", "300 seconds (5 min)"};
+        "10 seconds", "30 seconds (Default)", "1 minute", "5 minutes", "10 minutes",
+        "30 minutes", "1 hour", "2 hours", "4 hours", "8 hours"};
     bool pollMatched = false;
-    for (size_t i = 0; i < 8; ++i) {
+    for (size_t i = 0; i < 10; ++i) {
       const bool sel = (curPollSec == kPollOpts[i]);
       if (sel) pollMatched = true;
       char vbuf[16];
@@ -396,7 +414,28 @@ class Manager {
       std::snprintf(lbuf, sizeof(lbuf), "%u seconds (Custom)", static_cast<unsigned>(curPollSec));
       detail::appendOption(html, vbuf, lbuf, true);
     }
-    html += "</select>";
+    html += "</select></div><div><label for=\"screen_refresh_sec\">Screen Refresh (Local)</label>"
+            "<select id=\"screen_refresh_sec\" name=\"screen_refresh_sec\">";
+    static constexpr uint16_t kScrRefOpts[] = {0, 10, 30, 60, 300, 600, 1800};
+    static const char* const kScrRefLbls[] = {
+        "Off (poll only)", "10 seconds", "30 seconds", "1 minute (Default)",
+        "5 minutes", "10 minutes", "30 minutes"};
+    bool scrMatched = false;
+    for (size_t i = 0; i < 7; ++i) {
+      const bool sel = (prefs_->screenRefreshSec == kScrRefOpts[i]);
+      if (sel) scrMatched = true;
+      char vbuf[16];
+      std::snprintf(vbuf, sizeof(vbuf), "%u", static_cast<unsigned>(kScrRefOpts[i]));
+      detail::appendOption(html, vbuf, kScrRefLbls[i], sel);
+    }
+    if (!scrMatched) {
+      char vbuf[16], lbuf[32];
+      std::snprintf(vbuf, sizeof(vbuf), "%u", static_cast<unsigned>(prefs_->screenRefreshSec));
+      std::snprintf(lbuf, sizeof(lbuf), "%us (Custom)", static_cast<unsigned>(prefs_->screenRefreshSec));
+      detail::appendOption(html, vbuf, lbuf, true);
+    }
+    html += "</select></div></div>";
+    html += "<div class=\"hint\">Local screen refresh updates remaining time without Wi-Fi or waking the frontlight.</div>";
 
     html += "<label for=\"cam_poll_sec\">Camera Auto-Refresh</label><select id=\"cam_poll_sec\" name=\"cam_poll_sec\">";
     static constexpr uint16_t kCamPollOpts[] = {0, 30, 60, 120, 300};
@@ -461,13 +500,23 @@ class Manager {
     }
     html += "</select></div><div>";
 
-    html += "<label for=\"sleep_timeout\">Sleep Timeout</label><select id=\"sleep_timeout\" name=\"sleep_timeout\">";
-    static constexpr uint16_t kSlpOpts[] = {5, 10, 15, 30, 60, 0};
-    static const char* const kSlpLbls[] = {"5 min", "10 min", "15 min", "30 min", "60 min", "Never"};
-    for (size_t i = 0; i < 6; ++i) {
+    html += "<label for=\"sleep_timeout\">Idle No-Job Sleep Timeout</label><select id=\"sleep_timeout\" name=\"sleep_timeout\">";
+    static constexpr uint16_t kSlpOpts[] = {5, 15, 30, 60, 120, 240, 0};
+    static const char* const kSlpLbls[] = {
+        "5 min", "15 min", "30 min", "1 hour", "2 hours (Default)", "4 hours", "Never"};
+    bool slpMatched = false;
+    for (size_t i = 0; i < 7; ++i) {
+      const bool sel = (prefs_->sleepTimeoutMin == kSlpOpts[i]);
+      if (sel) slpMatched = true;
       char vbuf[16];
       std::snprintf(vbuf, sizeof(vbuf), "%u", static_cast<unsigned>(kSlpOpts[i]));
-      detail::appendOption(html, vbuf, kSlpLbls[i], prefs_->sleepTimeoutMin == kSlpOpts[i]);
+      detail::appendOption(html, vbuf, kSlpLbls[i], sel);
+    }
+    if (!slpMatched) {
+      char vbuf[16], lbuf[32];
+      std::snprintf(vbuf, sizeof(vbuf), "%u", static_cast<unsigned>(prefs_->sleepTimeoutMin));
+      std::snprintf(lbuf, sizeof(lbuf), "%u min (Custom)", static_cast<unsigned>(prefs_->sleepTimeoutMin));
+      detail::appendOption(html, vbuf, lbuf, true);
     }
     html += "</select></div></div>";
 
@@ -564,12 +613,26 @@ class Manager {
 
     wifiChanged_ = (cfg_->ssid != prevSsid) || (cfg_->password != prevPass);
 
-    // 4. Parse Poll Rate, Display, Frontlight, and Power settings
+    // 4. Parse Poll Mode, Poll Rate, Screen Refresh, Display, Frontlight, and Power settings
+    if (server_->hasArg("poll_mode")) {
+      prefs_->pollDynamic = (server_->arg("poll_mode") == "1");
+      cfg_->pollDynamic = prefs_->pollDynamic;
+    }
+    if (server_->hasArg("poll_dyn_div")) {
+      const int dv = static_cast<int>(std::strtol(server_->arg("poll_dyn_div").c_str(), nullptr, 10));
+      prefs_->pollDynDiv = config_store::detail::clampPollDynDiv(dv);
+      cfg_->pollDynDiv = prefs_->pollDynDiv;
+    }
     if (server_->hasArg("poll_sec")) {
       const long sec = std::strtol(server_->arg("poll_sec").c_str(), nullptr, 10);
       prefs_->pollMs = config_store::detail::clampPollSecToMs(static_cast<double>(sec));
       cfg_->pollMs = prefs_->pollMs;
       cfg_->hasExplicitPoll = true;
+    }
+    if (server_->hasArg("screen_refresh_sec")) {
+      const long sr = std::strtol(server_->arg("screen_refresh_sec").c_str(), nullptr, 10);
+      prefs_->screenRefreshSec = config_store::detail::clampScreenRefreshSec(sr);
+      cfg_->screenRefreshSec = prefs_->screenRefreshSec;
     }
     if (server_->hasArg("cam_poll_sec")) {
       const long cp = std::strtol(server_->arg("cam_poll_sec").c_str(), nullptr, 10);

@@ -42,10 +42,99 @@ OVERRIDE_MIN_PCT = 10
 OVERRIDE_MAX_PCT = 300
 OVERRIDE_STEP_PCT = 10
 
+# Default Makera Z1 3-axis travel envelope in machine coordinates (MPos, mm).
+# Home (0, 0, 0) is at rear-right-top; reachable work area lies in negative space
+# (X: 200 mm, Y: 200 mm, Z: 100 mm). Override via Z1TravelLimits or env vars.
+DEFAULT_Z1_SOFT_LIMIT_X_MIN_MM = -200.0
+DEFAULT_Z1_SOFT_LIMIT_X_MAX_MM = 0.0
+DEFAULT_Z1_SOFT_LIMIT_Y_MIN_MM = -200.0
+DEFAULT_Z1_SOFT_LIMIT_Y_MAX_MM = 0.0
+DEFAULT_Z1_SOFT_LIMIT_Z_MIN_MM = -100.0
+DEFAULT_Z1_SOFT_LIMIT_Z_MAX_MM = 0.0
+SOFT_LIMIT_EPS_MM = 1e-3
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else default
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Z1TravelLimits:
+    """Configurable Makera Z1 machine-coordinate (MPos) soft-limit travel bounds in mm."""
+
+    x_min: float = DEFAULT_Z1_SOFT_LIMIT_X_MIN_MM
+    x_max: float = DEFAULT_Z1_SOFT_LIMIT_X_MAX_MM
+    y_min: float = DEFAULT_Z1_SOFT_LIMIT_Y_MIN_MM
+    y_max: float = DEFAULT_Z1_SOFT_LIMIT_Y_MAX_MM
+    z_min: float = DEFAULT_Z1_SOFT_LIMIT_Z_MIN_MM
+    z_max: float = DEFAULT_Z1_SOFT_LIMIT_Z_MAX_MM
+
+    def __post_init__(self) -> None:
+        for axis, lo, hi in (
+            ("X", self.x_min, self.x_max),
+            ("Y", self.y_min, self.y_max),
+            ("Z", self.z_min, self.z_max),
+        ):
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                raise ValueError(f"Non-finite soft-limit bounds for {axis}: [{lo}, {hi}]")
+            if lo >= hi:
+                raise ValueError(f"Invalid soft-limit bounds for {axis}: min ({lo}) must be < max ({hi})")
+
+    @classmethod
+    def from_env(cls) -> "Z1TravelLimits":
+        return cls(
+            x_min=_env_float("Z1_MONITOR_SOFT_LIMIT_X_MIN", DEFAULT_Z1_SOFT_LIMIT_X_MIN_MM),
+            x_max=_env_float("Z1_MONITOR_SOFT_LIMIT_X_MAX", DEFAULT_Z1_SOFT_LIMIT_X_MAX_MM),
+            y_min=_env_float("Z1_MONITOR_SOFT_LIMIT_Y_MIN", DEFAULT_Z1_SOFT_LIMIT_Y_MIN_MM),
+            y_max=_env_float("Z1_MONITOR_SOFT_LIMIT_Y_MAX", DEFAULT_Z1_SOFT_LIMIT_Y_MAX_MM),
+            z_min=_env_float("Z1_MONITOR_SOFT_LIMIT_Z_MIN", DEFAULT_Z1_SOFT_LIMIT_Z_MIN_MM),
+            z_max=_env_float("Z1_MONITOR_SOFT_LIMIT_Z_MAX", DEFAULT_Z1_SOFT_LIMIT_Z_MAX_MM),
+        )
+
+    def axis_bounds(self, axis: str) -> Tuple[float, float]:
+        key = axis.upper()
+        if key == "X":
+            return (self.x_min, self.x_max)
+        if key == "Y":
+            return (self.y_min, self.y_max)
+        if key == "Z":
+            return (self.z_min, self.z_max)
+        raise ValueError(f"Unknown axis: {axis!r}")
+
+    def to_dict(self) -> Dict[str, float]:
+        return {
+            "x_min": float(self.x_min),
+            "x_max": float(self.x_max),
+            "y_min": float(self.y_min),
+            "y_max": float(self.y_max),
+            "z_min": float(self.z_min),
+            "z_max": float(self.z_max),
+        }
+
 
 def clamp_override_pct(pct: int | float) -> int:
     """Clamp a feed or spindle override percentage to Makera Z1's valid 10..300% range."""
     return max(OVERRIDE_MIN_PCT, min(OVERRIDE_MAX_PCT, int(round(float(pct)))))
+
+
+class Z1SoftLimitError(ValueError):
+    """Raised when a Z1 job's projected machine coordinates exceed soft-limit travel bounds."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        violations: Optional[List[Dict[str, object]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.violations: List[Dict[str, object]] = list(violations or [])
 
 
 class Z1TransferError(RuntimeError):
@@ -198,9 +287,72 @@ def build_goto_frames(
     )
 
 
+QUICK_MOVE_TARGETS: Dict[str, str] = {
+    "clearance": "M496.1",
+    "work_origin": "M496.2",
+    "anchor1": "M496.3",
+    "anchor2": "M496.4",
+}
+
+_QUICK_MOVE_ALIASES: Dict[str, str] = {
+    "clearance": "clearance",
+    "park": "clearance",
+    "m496.1": "clearance",
+    "work_origin": "work_origin",
+    "work-origin": "work_origin",
+    "workorigin": "work_origin",
+    "origin": "work_origin",
+    "m496.2": "work_origin",
+    "anchor1": "anchor1",
+    "anchor_1": "anchor1",
+    "anchor-1": "anchor1",
+    "m496.3": "anchor1",
+    "anchor2": "anchor2",
+    "anchor_2": "anchor2",
+    "anchor-2": "anchor2",
+    "m496.4": "anchor2",
+}
+
+
+def normalize_quick_move_target(target: Optional[str]) -> Tuple[str, str]:
+    """Validate and normalize a Makera Z1 M496.x quick-move preset target."""
+    raw = str(target or "").strip().lower()
+    canon = _QUICK_MOVE_ALIASES.get(raw)
+    if canon is None:
+        valid = ", ".join(QUICK_MOVE_TARGETS.keys())
+        raise ValueError(f"Unsupported quick_move target '{target}'. Expected one of: {valid}")
+    return canon, QUICK_MOVE_TARGETS[canon]
+
+
+def build_quick_move_frame(target: str) -> bytes:
+    """
+    Build a Makera Z1 `0xA2` (`PTYPE_CTRL_MULTI`) M496.x quick-move frame with NO trailing newline:
+      - `clearance`   -> `M496.1` (lifts Z to clearance, moves XY to clearance park)
+      - `work_origin` -> `M496.2` (lifts Z to clearance, moves XY to active WCS X0 Y0)
+      - `anchor1`     -> `M496.3` (lifts Z to clearance, moves XY to Anchor 1)
+      - `anchor2`     -> `M496.4` (lifts Z to clearance, moves XY to Anchor 2)
+    """
+    _, gcode = normalize_quick_move_target(target)
+    return build_ctrl_multi_frame(gcode)
+
+
 def encode_sd_path_for_console(sd_path: str) -> str:
     """Replace spaces with `\\x01` as required by Makera Z1 / Smoothieware console commands."""
     return str(sd_path or "").replace("\\", "/").replace(" ", "\x01")
+
+
+def build_light_frame(on: bool = True) -> bytes:
+    """
+    Build a Makera Z1 `0xA2` enclosure work-light frame (no trailing newline):
+      - ON:  `M821`
+      - OFF: `M822`
+    Toggles `switch.light` directly without stalling the motion queue.
+    """
+    return build_ctrl_multi_frame("M821" if on else "M822")
+
+
+FRAME_LIGHT_ON = build_light_frame(True)
+FRAME_LIGHT_OFF = build_light_frame(False)
 
 
 def build_auto_blow_frame(enable: bool = True, power: Optional[int] = None) -> bytes:
@@ -380,6 +532,8 @@ class Z1Telemetry:
     raw_state: str = "Idle"
     mpos: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     wpos: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    has_mpos: bool = False
+    has_wpos: bool = False
     feed_cur: float = 0.0
     feed_req: float = 0.0
     feed_override_pct: float = 100.0
@@ -456,9 +610,11 @@ def parse_status_payload(payload: bytes | str) -> Optional[Z1Telemetry]:
         if key == "MPos":
             padded = (vals + [0.0, 0.0, 0.0])[:3]
             telem.mpos = [round(v, 4) for v in padded]
+            telem.has_mpos = True
         elif key == "WPos":
             padded = (vals + [0.0, 0.0, 0.0])[:3]
             telem.wpos = [round(v, 4) for v in padded]
+            telem.has_wpos = True
         elif key == "F":
             telem.feed_cur = vals[0]
             if len(vals) >= 2:
@@ -495,6 +651,33 @@ def parse_status_payload(payload: bytes | str) -> Optional[Z1Telemetry]:
             telem.halt_reason = int(round(vals[0]))
 
     return telem
+
+
+def parse_diagnose_payload(payload: bytes | str) -> Dict[str, Any]:
+    """
+    Parse Makera Z1 `0x82` (`PTYPE_DIAG_RES`) diagnose telemetry string:
+      `{S:...|L:...|V:...|F:...|G:<light_on>,...|T:...|C:...|E:...|P:...|I:...|RSSI:...}`
+    Returns a dict with parsed fields (currently `light_on: Optional[bool]`).
+    """
+    text = payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    inner = text[start + 1 : end].strip()
+    if not inner:
+        return {}
+    result: Dict[str, Any] = {}
+    for token in inner.split("|"):
+        if ":" not in token:
+            continue
+        key, val_str = token.split(":", 1)
+        key = key.strip()
+        if key == "G":
+            vals = _parse_float_list(val_str)
+            if vals:
+                result["light_on"] = bool(int(round(vals[0])))
+    return result
 
 
 class ConsoleLineAssembler:
@@ -847,6 +1030,7 @@ class PoliteCoexistenceTracker:
         self.sd_path: Optional[str] = None
         self.sd_size_bytes: Optional[int] = None
         self.est_sec_reported: Optional[float] = None
+        self.light_on: Optional[bool] = None
 
     def in_sd_backoff(self, now_mono: Optional[float] = None) -> bool:
         now = time.monotonic() if now_mono is None else now_mono
@@ -932,6 +1116,12 @@ class PoliteCoexistenceTracker:
                 self.prev_has_p_field = telem.has_p_field
                 self.prev_state = telem.state
             return telem, None, []
+
+        if frame.ptype == PTYPE_DIAG_RES:
+            diag = parse_diagnose_payload(frame.payload)
+            if "light_on" in diag:
+                self.light_on = bool(diag["light_on"])
+            return None, None, []
 
         if frame.ptype == PTYPE_NORMAL_INFO:
             lines = console.feed(frame.payload)
@@ -1189,11 +1379,13 @@ class MakeraZ1TcpMonitorClient:
         on_progress: Optional[Callable[[ProgressReply, PoliteCoexistenceTracker], None]] = None,
         on_connection_change: Optional[Callable[[bool, Optional[str]], None]] = None,
         on_before_poll: Optional[Callable[[PoliteCoexistenceTracker, float], None]] = None,
+        on_diagnose: Optional[Callable[[Dict[str, Any], PoliteCoexistenceTracker], None]] = None,
     ) -> None:
         self._on_telemetry = on_telemetry
         self._on_progress = on_progress
         self._on_connection_change = on_connection_change
         self._on_before_poll = on_before_poll
+        self._on_diagnose = on_diagnose
         self._lock = threading.Lock()
         self._tx_lock = threading.Lock()
         self._rpc_lock = threading.Lock()
@@ -1346,6 +1538,23 @@ class MakeraZ1TcpMonitorClient:
             raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
         return clamped
 
+    def set_light(self, on: bool) -> bool:
+        """
+        Send a Makera Z1 `0xA2` enclosure light command (`M821` ON / `M822` OFF,
+        no trailing newline) and return the requested boolean state.
+        """
+        target = bool(on)
+        if not self._send_packet(build_light_frame(target)):
+            raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
+        self.tracker.light_on = target
+        return target
+
+    def request_diagnose(self) -> bool:
+        """Politely request one `0x82` diagnose report (`diagnose`) unless in SD transfer backoff."""
+        if self.tracker.in_sd_backoff():
+            return False
+        return self._send_packet(FRAME_DIAGNOSE_CMD)
+
     def _send_packet_sequence(self, frames: Tuple[bytes, ...], inter_frame_sec: float = 0.015) -> bool:
         with self._tx_lock:
             with self._lock:
@@ -1388,6 +1597,14 @@ class MakeraZ1TcpMonitorClient:
         if not self._send_packet_sequence(frames):
             raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
         return True
+
+    def send_quick_move(self, target: str) -> str:
+        """Send a Makera Z1 `M496.x` quick-move preset frame (`0xA2`, no trailing newline) over TCP :2222."""
+        _, gcode = normalize_quick_move_target(target)
+        frame = build_ctrl_multi_frame(gcode)
+        if not self._send_packet(frame):
+            raise RuntimeError("Makera Z1 TCP :2222 socket is not connected")
+        return gcode
 
     def list_sd_files(
         self,
@@ -2691,6 +2908,10 @@ class MakeraZ1TcpMonitorClient:
                                 self._on_telemetry(telem, self.tracker)
                             if prog is not None and self._on_progress is not None:
                                 self._on_progress(prog, self.tracker)
+                            if frm.ptype == PTYPE_DIAG_RES and self._on_diagnose is not None:
+                                diag = parse_diagnose_payload(frm.payload)
+                                if diag:
+                                    self._on_diagnose(diag, self.tracker)
                     except socket.timeout:
                         pass
 

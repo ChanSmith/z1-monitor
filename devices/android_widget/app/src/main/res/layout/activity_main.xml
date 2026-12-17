@@ -46,6 +46,22 @@
             </LinearLayout>
 
             <Button
+                android:id="@+id/btn_refresh_now"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:backgroundTint="#1E293B"
+                android:contentDescription="Refresh now"
+                android:minHeight="36dp"
+                android:minWidth="40dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="↻"
+                android:textColor="#38BDF8"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <Button
                 android:id="@+id/btn_toggle_settings"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -140,6 +156,53 @@
                 android:text="Use 24-hour wall-clock times"
                 android:textColor="#E2E8F0"
                 android:textSize="13sp" />
+
+            <CheckBox
+                android:id="@+id/cb_persistent_notif"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:buttonTint="#F59E0B"
+                android:text="Persistent status notification (live countdown)"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <CheckBox
+                android:id="@+id/cb_tool_alarm"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:buttonTint="#F59E0B"
+                android:text="Alarm at tool changes (toggleable in notification)"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <CheckBox
+                android:id="@+id/cb_finish_alarm"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:buttonTint="#F59E0B"
+                android:text="Alarm when job finishes"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Promote Notification Above Silent Within"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Spinner
+                android:id="@+id/sp_notif_promote"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/input_bg"
+                android:padding="8dp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -873,6 +936,30 @@
                         android:textSize="12.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_ctrl_quick_move"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="6dp"
+                    android:backgroundTint="#1E293B"
+                    android:text="📍 Quick Move"
+                    android:textAllCaps="false"
+                    android:textColor="#F59E0B"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btn_ctrl_pause_after_op"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="6dp"
+                    android:backgroundTint="#1E293B"
+                    android:text="⏸ Pause After Current Op"
+                    android:textAllCaps="false"
+                    android:textColor="#FDE68A"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <!-- Feed Override Row -->
                 <LinearLayout

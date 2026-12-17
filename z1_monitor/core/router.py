@@ -29,7 +29,12 @@ from .camera import (
     pack_camera_patch_header,
     parse_rect,
 )
-from .protocol import Z1TransferCancelledError, Z1TransferError, Z1TransferRejectedError
+from .protocol import (
+    Z1SoftLimitError,
+    Z1TransferCancelledError,
+    Z1TransferError,
+    Z1TransferRejectedError,
+)
 from .service import MONITOR_SERVICE, MonitorService, detect_lan_ip
 
 _ORIG_DETECT_LAN_IP = detect_lan_ip
@@ -91,6 +96,13 @@ class MachineActionRequest(BaseModel):
     y: Optional[float] = None
     z: Optional[float] = None
     feed: Optional[float] = None
+    target: Optional[str] = None
+
+
+class ScheduledPauseRequest(BaseModel):
+    segment_index: Optional[int] = None
+    enabled: Optional[bool] = None
+    action: Optional[str] = None
 
 
 class DemoControlRequest(BaseModel):
@@ -448,15 +460,125 @@ def create_core_monitor_router(
 
     @router.get("/api/monitor/status")
     def get_monitor_status(request: Request) -> JSONResponse:
+        from .models import EXPECTED_FIRMWARE_VERSION
+
         if _is_interactive_ui_request(request):
             svc.note_ui_activity()
+        fw_hdr = (request.headers.get("x-z1-fw-version") or "").strip()
+        dev_hdr = (request.headers.get("x-z1-device") or "").strip()
+        resp_headers = {
+            **no_store,
+            "X-Z1-Expected-FW": EXPECTED_FIRMWARE_VERSION,
+            "X-Z1-FW-Mismatch": "0",
+        }
+        if fw_hdr or dev_hdr:
+            client_ip = request.client.host if request.client else ""
+            info = svc.record_companion_client(
+                device=dev_hdr or "companion",
+                fw_version=fw_hdr or None,
+                client_ip=client_ip,
+            )
+            resp_headers["X-Z1-Expected-FW"] = info.expected_version
+            resp_headers["X-Z1-FW-Mismatch"] = "1" if info.mismatch else "0"
         data = svc.get_status(base_url=resolve_lan_base_url(request))
-        return JSONResponse(content=data, headers=no_store)
+        return JSONResponse(content=data, headers=resp_headers)
 
     @router.get("/api/monitor/summary")
-    def get_monitor_summary() -> Response:
-        compact = json.dumps(svc.get_compact_summary(), separators=(",", ":"))
-        return Response(content=compact, media_type="application/json", headers=no_store)
+    def get_monitor_summary(request: Request) -> Response:
+        from .models import EXPECTED_FIRMWARE_VERSION
+
+        fw_hdr = (request.headers.get("x-z1-fw-version") or "").strip()
+        dev_hdr = (request.headers.get("x-z1-device") or "").strip()
+        resp_headers = {
+            **no_store,
+            "X-Z1-Expected-FW": EXPECTED_FIRMWARE_VERSION,
+            "X-Z1-FW-Mismatch": "0",
+        }
+        if fw_hdr or dev_hdr:
+            client_ip = request.client.host if request.client else ""
+            info = svc.record_companion_client(
+                device=dev_hdr or "companion",
+                fw_version=fw_hdr or None,
+                client_ip=client_ip,
+            )
+            resp_headers["X-Z1-Expected-FW"] = info.expected_version
+            resp_headers["X-Z1-FW-Mismatch"] = "1" if info.mismatch else "0"
+        compact = json.dumps(svc.get_compact_summary(device=dev_hdr or None), separators=(",", ":"))
+        return Response(content=compact, media_type="application/json", headers=resp_headers)
+
+    @router.get("/api/monitor/events")
+    async def get_monitor_events(
+        request: Request,
+        max_events: int = 0,
+    ) -> StreamingResponse:
+        """
+        Real-time Server-Sent Events (`text/event-stream`) pushing compact `<1.2 KB`
+        summary JSON frames whenever `MonitorService` state, telemetry, or active job changes.
+        Works over both LAN HTTP and Remote Pinned-TLS HTTPS with zero extra client dependencies.
+        """
+        dev_hdr = (request.headers.get("x-z1-device") or "").strip() or None
+        fw_hdr = (request.headers.get("x-z1-fw-version") or "").strip()
+        if fw_hdr or dev_hdr:
+            client_ip = request.client.host if request.client else ""
+            svc.record_companion_client(
+                device=dev_hdr or "companion",
+                fw_version=fw_hdr or None,
+                client_ip=client_ip,
+            )
+
+        loop = asyncio.get_running_loop()
+        update_event = asyncio.Event()
+        closed = False
+
+        def _on_service_update(_summary: Optional[Mapping[str, Any]] = None) -> None:
+            if not closed:
+                try:
+                    loop.call_soon_threadsafe(update_event.set)
+                except RuntimeError:
+                    pass
+
+        svc.add_listener(_on_service_update)
+
+        async def _event_stream():
+            nonlocal closed
+            sent_count = 0
+            last_text = ""
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    text = json.dumps(
+                        svc.get_compact_summary(device=dev_hdr),
+                        separators=(",", ":"),
+                    )
+                    if text != last_text:
+                        last_text = text
+                        sent_count += 1
+                        yield f"event: summary\ndata: {text}\n\n"
+                        if max_events > 0 and sent_count >= max_events:
+                            break
+                    try:
+                        await asyncio.wait_for(update_event.wait(), timeout=15.0)
+                        update_event.clear()
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                pass
+            finally:
+                closed = True
+                svc.remove_listener(_on_service_update)
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                **no_store,
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @router.get("/api/monitor/displays")
     def get_monitor_displays() -> JSONResponse:
@@ -468,9 +590,11 @@ def create_core_monitor_router(
                 "notifications": svc.get_notification_status(),
                 "core_endpoints": {
                     "summary": "/api/monitor/summary",
+                    "events": "/api/monitor/events",
                     "websocket": "/api/monitor/ws",
                     "status": "/api/monitor/status",
                     "machine_action": "/api/monitor/machine-action",
+                    "scheduled_pause": "/api/monitor/scheduled-pause",
                 },
             },
             headers=no_store,
@@ -556,8 +680,13 @@ def create_core_monitor_router(
                     except (TypeError, ValueError):
                         await _send_summary(force=True, extra={"ok": False, "error": "Invalid 'value' for action"})
                         continue
+                target_arg = payload.get("target")
                 try:
-                    svc.machine_action(act, value=val_arg)
+                    svc.machine_action(
+                        act,
+                        value=val_arg,
+                        target=str(target_arg) if target_arg is not None else None,
+                    )
                 except (ValueError, RuntimeError) as exc:
                     await _send_summary(force=True, extra={"ok": False, "error": str(exc)})
                 else:
@@ -783,6 +912,7 @@ def create_core_monitor_router(
                 y=req.y,
                 z=req.z,
                 feed=req.feed,
+                target=req.target,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -793,6 +923,36 @@ def create_core_monitor_router(
         payload["action"] = res["action"]
         if "value" in res and res["value"] is not None:
             payload["value"] = res["value"]
+        if "target" in res and res["target"] is not None:
+            payload["target"] = res["target"]
+        if "gcode" in res and res["gcode"] is not None:
+            payload["gcode"] = res["gcode"]
+        if "light_on" in res and res["light_on"] is not None:
+            payload["light_on"] = bool(res["light_on"])
+        if "armed_segments" in res:
+            payload["armed_segments"] = list(res["armed_segments"])
+        return JSONResponse(content=payload, headers=no_store)
+
+    @router.post("/api/monitor/scheduled-pause")
+    def post_monitor_scheduled_pause(req: ScheduledPauseRequest, request: Request) -> JSONResponse:
+        try:
+            res = svc.set_scheduled_pause(
+                segment_index=req.segment_index,
+                enabled=req.enabled,
+                action=req.action,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        payload = svc.get_status(base_url=resolve_lan_base_url(request))
+        payload["ok"] = True
+        payload["action"] = res.get("action", "set_scheduled_pause")
+        payload["armed_segments"] = list(res.get("armed_segments", []))
+        if "segment_index" in res:
+            payload["segment_index"] = res["segment_index"]
+        if "enabled" in res:
+            payload["enabled"] = bool(res["enabled"])
         return JSONResponse(content=payload, headers=no_store)
 
     @router.post("/api/monitor/demo")
@@ -1467,6 +1627,7 @@ def create_core_monitor_router(
         auto_blow = True
         auto_blow_power: Optional[int] = None
         start = True
+        bbox: Optional[Any] = None
         async_mode = _parse_bool(
             request.query_params.get("async") or request.query_params.get("async_mode"),
             False,
@@ -1488,6 +1649,10 @@ def create_core_monitor_router(
                 auto_blow = _parse_bool(form.get("auto_blow"), True)
                 auto_blow_power = _parse_opt_int_field(form.get("auto_blow_power"), "auto_blow_power")
                 start = _parse_bool(form.get("start"), True)
+                if form.get("bbox") is not None:
+                    raw_bbox = str(form.get("bbox") or "").strip()
+                    if raw_bbox:
+                        bbox = raw_bbox
                 if form.get("async") is not None or form.get("async_mode") is not None:
                     async_mode = _parse_bool(form.get("async") or form.get("async_mode"), async_mode)
             else:
@@ -1529,6 +1694,8 @@ def create_core_monitor_router(
                 auto_blow = _parse_bool(body.get("auto_blow"), True)
                 auto_blow_power = _parse_opt_int_field(body.get("auto_blow_power"), "auto_blow_power")
                 start = _parse_bool(body.get("start"), True)
+                if "bbox" in body and body.get("bbox") is not None:
+                    bbox = body.get("bbox")
                 if "async" in body or "async_mode" in body:
                     async_mode = _parse_bool(body.get("async") if "async" in body else body.get("async_mode"), async_mode)
 
@@ -1557,6 +1724,7 @@ def create_core_monitor_router(
                     auto_blow=auto_blow,
                     auto_blow_power=auto_blow_power,
                     start=start,
+                    bbox=bbox,
                 )
                 return JSONResponse(status_code=202, content=res, headers=no_store)
 
@@ -1572,6 +1740,20 @@ def create_core_monitor_router(
                 auto_blow=auto_blow,
                 auto_blow_power=auto_blow_power,
                 start=start,
+                bbox=bbox,
+            )
+        except Z1SoftLimitError as exc:
+            msg = str(exc) or "Pre-flight soft-limit check failed"
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": msg,
+                    "detail": msg,
+                    "soft_limit_exceeded": True,
+                    "violations": list(exc.violations),
+                },
+                headers=no_store,
             )
         except ValueError as exc:
             msg = str(exc) or "Invalid job parameters"

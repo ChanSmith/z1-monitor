@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from io import BytesIO
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -729,3 +731,392 @@ def test_camera_touch_cooldown_keeps_upstream_alive_past_idle_grace(
         assert cam.get_status()["cooldown_remaining_sec"] == 0.0
     finally:
         cam.shutdown()
+
+
+def test_apply_antiglare_recovers_near_clipped_detail_and_dehaze() -> None:
+    """
+    Spatially-adaptive anti-glare must:
+    - Amplify subtle engraving / channel-differential texture inside near-clipped glare
+    - Attenuate blinding specular glare hotspots well below 230
+    - Remove optical veiling haze from lifted dark wasteboards without washing them out
+    - Handle tiny edge-case array dimensions safely
+    """
+    frame = np.full((480, 640, 3), (62, 60, 58), dtype=np.uint8)  # hazy dark wasteboard
+    # Bright brass workpiece under strong overhead LED glare (R/G near-clipped, B retains texture)
+    frame[120:360, 140:500] = (252, 248, 224)
+    # Subtle engraved stripes inside the glare patch (small 10-16 level groove contrast)
+    for x in range(200, 440, 16):
+        frame[170:310, x : x + 4] = (242, 234, 196)
+
+    out = apply_antiglare(frame)
+    assert out.shape == frame.shape
+    assert out.dtype == np.uint8
+
+    # 1. Specular glare plateau is strongly compressed below eye-straining white
+    glare_in_mean = float(frame[170:310, 200:440].mean())
+    glare_out_mean = float(out[170:310, 200:440].mean())
+    assert glare_out_mean < glare_in_mean - 35.0
+    assert glare_out_mean < 220.0
+
+    # 2. Local contrast of the subtle engraving stripes inside the glare is measurably boosted
+    in_roi_luma = frame[180:300, 200:440].mean(axis=2)
+    out_roi_luma = out[180:300, 200:440].mean(axis=2)
+    assert float(out_roi_luma.std()) > float(in_roi_luma.std()) * 1.4
+
+    # 3. Veiling haze on the dark wasteboard is reduced (deeper blacks, not washed out)
+    bg_in = float(frame[20:80, 20:80].mean())
+    bg_out = float(out[20:80, 20:80].mean())
+    assert bg_out < bg_in
+
+    # 4. Tiny edge-case frames must not raise
+    for tiny_shape in ((1, 1, 3), (3, 5, 3), (8, 8, 3)):
+        tiny = np.full(tiny_shape, 180, dtype=np.uint8)
+        tiny_out = apply_antiglare(tiny)
+        assert tiny_out.shape == tiny_shape
+        assert tiny_out.dtype == np.uint8
+
+
+def test_camera_zoom_pan_desktop_and_mobile_touch_ui() -> None:
+    """Verify desktop pan/zoom toolbar, mobile touch media query, and zoom/pan math in monitor.js."""
+    repo_root = Path(__file__).resolve().parent.parent
+    html_text = (repo_root / "static" / "monitor.html").read_text(encoding="utf-8")
+    css_text = (repo_root / "static" / "monitor.css").read_text(encoding="utf-8")
+    js_path = repo_root / "static" / "monitor.js"
+
+    for role in (
+        "cam-stage",
+        "cam-pan-toolbar",
+        "cam-pan-left",
+        "cam-pan-right",
+        "cam-pan-up",
+        "cam-pan-down",
+        "cam-pan-center",
+        "cam-zoom-in",
+        "cam-zoom-out",
+        "cam-zoom-readout",
+        "cam-zoom-reset",
+    ):
+        assert f'data-role="{role}"' in html_text, f"Missing camera role '{role}' in monitor.html"
+
+    # Mobile touch devices hide the desktop button bar and rely on pinch/drag gestures
+    assert "@media (hover: none) and (pointer: coarse)" in css_text
+    assert ".cam-pan-toolbar" in css_text
+    assert "touch-action: none" in css_text
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    chk = subprocess.run(
+        [node_bin, "--input-type=module", "--check"],
+        input=js_path.read_bytes(),
+        capture_output=True,
+        check=False,
+    )
+    assert chk.returncode == 0, f"monitor.js syntax error: {chk.stderr.decode(errors='replace')}"
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8").replace(/^export\s+/gm, "");
+
+const roleMap = new Map();
+function makeEl(role) {
+  const classes = new Set();
+  return {
+    role,
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    style: {},
+    attrs: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: function(k, v) { this.attrs[k] = String(v); },
+    getAttribute: function(k) { return this.attrs[k] || ""; },
+    removeAttribute: function(k) { delete this.attrs[k]; },
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 512 }),
+  };
+}
+
+for (const r of [
+  "cam-body", "cam-controls", "cam-btn-toggle", "cam-btn-enhance", "cam-btn-zoom",
+  "cam-status-pill", "cam-overlay", "cam-overlay-text", "cam-stage", "cam-stream-img",
+  "cam-pan-toolbar", "cam-pan-left", "cam-pan-right", "cam-pan-up", "cam-pan-down",
+  "cam-pan-center", "cam-zoom-in", "cam-zoom-out", "cam-zoom-readout", "cam-zoom-reset"
+]) {
+  roleMap.set(r, makeEl(r));
+}
+
+const storage = new Map();
+const sandbox = {
+  console,
+  Math,
+  Number,
+  Date,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  String,
+  Boolean,
+  RegExp,
+  encodeURIComponent,
+  decodeURIComponent,
+  parseFloat,
+  parseInt,
+  isNaN,
+  isFinite,
+  performance: { now: () => Date.now() },
+  URLSearchParams,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {},
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  navigator: { userAgent: "node", clipboard: {} },
+  window: { location: { origin: "http://127.0.0.1:8421", search: "", protocol: "http:", host: "127.0.0.1:8421" }, addEventListener: () => {} },
+  document: {
+    visibilityState: "visible",
+    documentElement: { setAttribute: () => {}, getAttribute: () => "", removeAttribute: () => {} },
+    getElementById: () => makeEl("id"),
+    querySelector: (sel) => {
+      const m = String(sel).match(/data-role="([^"]+)"/);
+      return m ? (roleMap.get(m[1]) || null) : null;
+    },
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  fetch: async () => ({ ok: false, json: async () => ({}) }),
+};
+
+vm.createContext(sandbox);
+const loadSrc = src.replace(/\ninit\(\);\s*$/, "\n") + "\nglobalThis.__state = state;\n";
+vm.runInContext(loadSrc, sandbox);
+const st = sandbox.__state;
+
+// 1. Stream URL uses full native resolution + passthrough q=0 when enhance=0, q=82 when enhance=1
+st.camEnhance = false;
+const urlRaw = sandbox.buildCameraStreamUrl();
+if (!urlRaw.includes("w=0&h=0&q=0&fps=12&enhance=0") || urlRaw.includes("crop=160")) {
+  throw new Error("Unexpected raw stream URL: " + urlRaw);
+}
+st.camEnhance = true;
+const urlEnh = sandbox.buildCameraStreamUrl();
+if (!urlEnh.includes("w=0&h=0&q=82&fps=12&enhance=1")) {
+  throw new Error("Unexpected enhanced stream URL: " + urlEnh);
+}
+
+// 2. Focal-point zoom keeps point under fingers/cursor locked
+st.camEnabled = true;
+sandbox.zoomCameraFromBaseline(1.0, 0.0, 0.0, 2.0, 0.25, -0.25, { targetFx: 0.25, targetFy: -0.25, persist: true, render: true });
+if (Math.abs(st.camZoom - 2.0) > 1e-6) throw new Error("Expected zoom=2.0, got " + st.camZoom);
+if (Math.abs(st.camPanX - 0.5) > 1e-3 || Math.abs(st.camPanY - (-0.5)) > 1e-3) {
+  throw new Error(`Expected pan=(0.5,-0.5), got (${st.camPanX},${st.camPanY})`);
+}
+const imgTransform = roleMap.get("cam-stream-img").style.transform;
+if (!imgTransform.includes("scale(2.0000)") || !imgTransform.includes("translate3d(-25.000%, 25.000%, 0)")) {
+  throw new Error("Unexpected CSS transform: " + imgTransform);
+}
+if (roleMap.get("cam-pan-toolbar").hidden !== false) {
+  throw new Error("Pan toolbar should be visible when zoomed");
+}
+
+// 3. Step pan clamps to [-1, 1] and disables edge button
+sandbox.setCameraViewport(2.0, 0.8, 0.0, { persist: true, render: true });
+sandbox.panCameraByStep(1, 0);
+if (st.camPanX !== 1.0) throw new Error("Expected clamped camPanX=1.0, got " + st.camPanX);
+if (!roleMap.get("cam-pan-right").disabled) throw new Error("Expected cam-pan-right disabled at right edge");
+
+// 4. Pixel drag panning (dragging right moves image right -> reveals left side -> decreases camPanX)
+sandbox.setCameraViewport(2.0, 0.0, 0.0, { persist: false, render: false });
+sandbox.panCameraByPixels(160, 0, 640, 512, { persist: false });
+if (Math.abs(st.camPanX - (-0.5)) > 1e-3) {
+  throw new Error("Expected camPanX=-0.5 after +160px drag, got " + st.camPanX);
+}
+
+// 5. Resetting to 1x clears pan, clears transform, and hides pan toolbar
+sandbox.setCameraViewport(1.0, 0.5, 0.5, { persist: true, render: true });
+if (st.camPanX !== 0 || st.camPanY !== 0) throw new Error("Expected pan reset at 1x");
+if (roleMap.get("cam-stream-img").style.transform !== "") throw new Error("Expected empty transform at 1x");
+if (roleMap.get("cam-pan-toolbar").hidden !== true) throw new Error("Expected pan toolbar hidden at 1x");
+"""
+    run_vm = subprocess.run(
+        [node_bin, "-e", harness, str(js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_vm.returncode == 0, f"Camera zoom/pan VM test failed:\n{run_vm.stderr}\n{run_vm.stdout}"
+
+
+def test_enclosure_light_protocol_service_live_and_ui(tmp_path: Path) -> None:
+    """Verify M821/M822 light framing, 0x82 diagnose G: parsing, live/demo API toggle, and web UI sync."""
+    import socket
+
+    from z1_monitor.core.protocol import (
+        FRAME_LIGHT_OFF,
+        FRAME_LIGHT_ON,
+        PTYPE_CTRL_MULTI,
+        PTYPE_CTRL_SINGLE,
+        PTYPE_DIAG_RES,
+        PTYPE_STATUS_RES,
+        FrameStreamDecoder,
+        build_frame,
+        build_light_frame,
+        parse_diagnose_payload,
+    )
+
+    # 1. Exact 0xA2 binary framing with NO trailing \r\n
+    dec = FrameStreamDecoder()
+    frames = dec.feed(FRAME_LIGHT_ON + FRAME_LIGHT_OFF)
+    assert len(frames) == 2
+    assert frames[0].ptype == PTYPE_CTRL_MULTI and frames[0].payload == b"M821"
+    assert frames[1].ptype == PTYPE_CTRL_MULTI and frames[1].payload == b"M822"
+    assert build_light_frame(True) == FRAME_LIGHT_ON
+    assert build_light_frame(False) == FRAME_LIGHT_OFF
+
+    # 2. 0x82 diagnose payload parsing
+    assert parse_diagnose_payload(
+        b"{S:0,12000,0,0,32,27|L:0,0|V:1,37|F:0,0|G:1,0,0,0,0|T:0|C:1|E:0,0,0,0,0,1,1,0|P:0,0|I:0|RSSI:-42}\n"
+    ) == {"light_on": True}
+    assert parse_diagnose_payload("{S:0|G:0,0,0,0,0|RSSI:-45}\n") == {"light_on": False}
+    assert parse_diagnose_payload("not a diagnose frame") == {}
+
+    # 3. Demo mode toggle via POST /api/monitor/machine-action + summary sync
+    svc_demo = MonitorService(start_discovery=False, uploads_dir=tmp_path / "uploads_light_demo")
+    svc_demo.start_demo()
+    app_demo = create_app(service=svc_demo, enable_displays=False)
+    try:
+        with TestClient(app_demo) as client:
+            st0 = client.get("/api/monitor/status").json()
+            assert st0["machine"]["light_on"] is True
+            assert client.get("/api/monitor/summary").json()["light_on"] is True
+
+            r_off = client.post("/api/monitor/machine-action", json={"action": "light_off"})
+            assert r_off.status_code == 200
+            assert r_off.json()["light_on"] is False
+            assert client.get("/api/monitor/status").json()["machine"]["light_on"] is False
+
+            r_tog = client.post("/api/monitor/machine-action", json={"action": "light_toggle"})
+            assert r_tog.status_code == 200
+            assert r_tog.json()["light_on"] is True
+            assert client.get("/api/monitor/summary").json()["light_on"] is True
+    finally:
+        svc_demo.shutdown()
+
+    # 4. Live TCP :2222 mock server: works even during Run state, sends M822/M821, reads back 0x82 G:
+    stop_evt = threading.Event()
+    rx_cmds: List[bytes] = []
+    light_hw = [True]
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = int(srv.getsockname()[1])
+
+    def _mock_z1_tcp() -> None:
+        srv.settimeout(0.2)
+        try:
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    conn.settimeout(0.2)
+                    peer_dec = FrameStreamDecoder()
+                    # Immediately emit a Run status frame + initial diagnose G:1
+                    conn.sendall(
+                        build_frame(
+                            PTYPE_STATUS_RES,
+                            b"<Run|MPos:0,0,0|WPos:1,2,-0.3|F:300,300,100|S:12000,12000,100|T:1,0,-1>",
+                        )
+                    )
+                    conn.sendall(build_frame(PTYPE_DIAG_RES, b"{S:12000|G:1,0,0,0,0|RSSI:-42}\n"))
+                    while not stop_evt.is_set():
+                        try:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                        except socket.timeout:
+                            continue
+                        for fr in peer_dec.feed(chunk):
+                            if fr.ptype == PTYPE_CTRL_SINGLE and fr.payload == b"?":
+                                conn.sendall(
+                                    build_frame(
+                                        PTYPE_STATUS_RES,
+                                        b"<Run|MPos:0,0,0|WPos:1,2,-0.3|F:300,300,100|S:12000,12000,100|T:1,0,-1>",
+                                    )
+                                )
+                            elif fr.ptype == PTYPE_CTRL_MULTI:
+                                rx_cmds.append(fr.payload)
+                                if fr.payload == b"M821":
+                                    light_hw[0] = True
+                                elif fr.payload == b"M822":
+                                    light_hw[0] = False
+                                elif fr.payload == b"diagnose":
+                                    g_val = 1 if light_hw[0] else 0
+                                    conn.sendall(
+                                        build_frame(PTYPE_DIAG_RES, f"{{S:12000|G:{g_val},0,0,0,0|RSSI:-42}}\n".encode())
+                                    )
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=_mock_z1_tcp, daemon=True)
+    t.start()
+
+    svc_live = MonitorService(start_discovery=False, uploads_dir=tmp_path / "uploads_light_live")
+    app_live = create_app(service=svc_live, enable_displays=False)
+    try:
+        svc_live.connect("127.0.0.1", port=port, auto_reconnect=False)
+        with TestClient(app_live) as client:
+            assert _wait_until(
+                lambda: (
+                    (st := client.get("/api/monitor/status").json())["connection"]["connected"] is True
+                    and st["machine"]["light_on"] is True
+                )
+            )
+            r_off = client.post("/api/monitor/machine-action", json={"action": "light_off"})
+            assert r_off.status_code == 200
+            assert r_off.json()["light_on"] is False
+            assert _wait_until(lambda: b"M822" in rx_cmds and light_hw[0] is False)
+            assert client.get("/api/monitor/status").json()["machine"]["light_on"] is False
+
+            r_on = client.post("/api/monitor/machine-action", json={"action": "light_on"})
+            assert r_on.status_code == 200
+            assert r_on.json()["light_on"] is True
+            assert _wait_until(lambda: b"M821" in rx_cmds and light_hw[0] is True)
+    finally:
+        stop_evt.set()
+        svc_live.shutdown()
+        t.join(timeout=2.0)
+
+    # 5. UI HTML roles and z1_standalone.js syntax check
+    repo_root = Path(__file__).resolve().parent.parent
+    html_text = (repo_root / "static" / "monitor.html").read_text(encoding="utf-8")
+    assert 'data-role="ctrl-btn-light"' in html_text
+    assert 'data-role="cam-btn-light"' in html_text
+    node_bin = shutil.which("node")
+    if node_bin:
+        for fname in ("monitor.js", "z1_standalone.js"):
+            chk = subprocess.run(
+                [node_bin, "--input-type=module", "--check"],
+                input=(repo_root / "static" / fname).read_bytes(),
+                capture_output=True,
+                check=False,
+            )
+            assert chk.returncode == 0, f"{fname} syntax error: {chk.stderr.decode(errors='replace')}"

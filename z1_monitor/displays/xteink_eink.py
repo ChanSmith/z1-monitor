@@ -31,6 +31,7 @@ from ..core.models import (
     MachineTelemetry,
     MonitorStatus,
     NextToolChange,
+    ScheduledPauseInfo,
     SdTransferProgress,
     SegmentProgress,
     SleepRenderContext,
@@ -1171,9 +1172,13 @@ def _draw_segmented_timeline_bar(
                 lbl = f"T{t_n}" if t_n is not None else "SWAP"
                 flag_positions.append((sx0, lbl))
 
+            if draw_tc_flags and getattr(seg, "pause_after", False) and idx < len(segments) - 1:
+                flag_positions.append((sx1, "PAUSE"))
+
             cur_x = sx1
 
         if draw_tc_flags and flag_positions:
+            flag_positions.sort(key=lambda item: item[0])
             last_flag_right = x0 + 2
             for fx, flbl in flag_positions:
                 _draw_rect(canvas, fx - 1, y0 - 13, fx + 1, y0, color=0)
@@ -1426,9 +1431,19 @@ def _render_view_overview(
     sel_op: int,
     dt_now: datetime,
     sd_transfer: Optional[SdTransferProgress] = None,
+    scheduled_pause: Optional[ScheduledPauseInfo] = None,
 ) -> None:
     panel_x0, panel_y0, panel_x1, panel_y1 = 18, 52, 782, 182
+    sp = scheduled_pause or ScheduledPauseInfo()
     has_upcoming = ntc.has_upcoming
+    sp_triggered = (not waiting_tool) and bool(sp.triggered_now)
+    sp_sooner = (
+        (not waiting_tool)
+        and (not sp_triggered)
+        and bool(sp.has_upcoming)
+        and sp.eta_sec is not None
+        and (not has_upcoming or ntc.eta_sec is None or float(sp.eta_sec) <= float(ntc.eta_sec))
+    )
     next_t_num = ntc.next_tool_number
     next_t_name = ntc.next_tool_name or "Manual Tool"
     next_op_name = _clean_op_display(ntc.next_op_name, fallback="Resume Pass")
@@ -1456,6 +1471,78 @@ def _render_view_overview(
         _draw_text(canvas, 400, panel_y0 + 14, hdr, scale=2, color=1, bold=True, align="center")
         _draw_text(canvas, 400, panel_y0 + 50, main_lbl, scale=3, color=1, bold=True, align="center")
         _draw_text(canvas, 400, panel_y0 + 96, sub_lbl, scale=2, color=1, align="center")
+    elif sp_triggered:
+        _draw_rect(canvas, panel_x0, panel_y0, panel_x1, panel_y1, color=0)
+        _draw_rect(canvas, panel_x0 + 4, panel_y0 + 4, panel_x1 - 4, panel_y1 - 4, color=1, thickness=2)
+
+        done_op_lbl = _clean_op_display(sp.triggered_segment_name, fallback="Operation")
+        hdr = _truncate_to_px("SCHEDULED PAUSE TRIGGERED", 724, scale=2, bold=True)
+        main_lbl = _truncate_to_px(f"PAUSED AFTER: {done_op_lbl}", 720, scale=3, bold=True)
+        sub_lbl = _truncate_to_px(f"INSPECT TO RESUME OR ABORT  |  AS OF {now_wall_str}", 724, scale=2)
+
+        _draw_text(canvas, 400, panel_y0 + 14, hdr, scale=2, color=1, bold=True, align="center")
+        _draw_text(canvas, 400, panel_y0 + 50, main_lbl, scale=3, color=1, bold=True, align="center")
+        _draw_text(canvas, 400, panel_y0 + 96, sub_lbl, scale=2, color=1, align="center")
+    elif sp_sooner:
+        _draw_rect(canvas, panel_x0, panel_y0, panel_x1, panel_y1, color=0, thickness=3)
+        _draw_rect(canvas, 404, panel_y0 + 10, 406, panel_y1 - 10, color=0)
+
+        sp_eta_val = max(0.0, float(sp.eta_sec or 0.0))
+        sp_wall_str = format_wall_clock_time(dt_now + timedelta(seconds=sp_eta_val), "12h")
+        _draw_text(canvas, panel_x0 + 16, panel_y0 + 10, "SCHEDULED PAUSE", scale=2, color=0, bold=True)
+        eta_str = format_duration_clock(sp.eta_sec)
+        digit_scale = _fit_scale_max(eta_str, 360, candidates=(7, 6, 5, 4, 3))
+        _draw_text(canvas, panel_x0 + 16, panel_y0 + 40, eta_str, scale=digit_scale, color=0, bold=True)
+        _draw_text(
+            canvas,
+            panel_x0 + 16,
+            panel_y0 + 108,
+            _truncate_to_px(f"AT {sp_wall_str}  |  AS OF {now_wall_str}", 358, medium_7x10=True, bold=True),
+            scale=1,
+            color=0,
+            bold=True,
+            medium_7x10=True,
+        )
+
+        p_tag = "AUTO PAUSE"
+        tag_w = _measure_text(p_tag, scale=2, bold=True) + 16
+        _draw_rect(canvas, 420, panel_y0 + 10, 420 + tag_w, panel_y0 + 34, color=0)
+        _draw_text(canvas, 428, panel_y0 + 15, p_tag, scale=2, color=1, bold=True)
+
+        armed_cnt = len(sp.armed_segments)
+        cnt_lbl = _truncate_to_px(f"{armed_cnt} ARMED", max(60, 766 - (420 + tag_w + 10)), scale=2)
+        _draw_text(canvas, 766, panel_y0 + 15, cnt_lbl, scale=2, color=0, align="right")
+
+        sp_op_clean = _clean_op_display(sp.next_segment_name, fallback=cur_op_clean)
+        next_y = _draw_wrapped_fit(
+            canvas,
+            420,
+            panel_y0 + 42,
+            f"AFTER: {sp_op_clean}",
+            max_px=342,
+            max_lines=2,
+            preferred_scale=2,
+            color=0,
+            bold=True,
+        )
+        op_y = max(panel_y0 + 82, min(panel_y0 + 88, next_y + 2))
+        _draw_rect(canvas, 420, op_y - 4, 766, op_y - 3, color=0)
+        before_lbl = (
+            f"BEFORE: {_clean_op_display(sp.next_op_after_pause, fallback='Next Op')}"
+            if sp.next_op_after_pause
+            else cur_op_clean
+        )
+        _draw_wrapped_fit(
+            canvas,
+            420,
+            op_y,
+            before_lbl,
+            max_px=342,
+            max_lines=2,
+            preferred_scale=2,
+            color=0,
+            bold=False,
+        )
     elif has_upcoming:
         _draw_rect(canvas, panel_x0, panel_y0, panel_x1, panel_y1, color=0, thickness=3)
         _draw_rect(canvas, 404, panel_y0 + 10, 406, panel_y1 - 10, color=0)
@@ -1715,8 +1802,18 @@ def _render_view_clock(
     waiting_tool: bool,
     dt_now: datetime,
     sd_transfer: Optional[SdTransferProgress] = None,
+    scheduled_pause: Optional[ScheduledPauseInfo] = None,
 ) -> None:
+    sp = scheduled_pause or ScheduledPauseInfo()
     has_upcoming = ntc.has_upcoming
+    sp_triggered = (not waiting_tool) and bool(sp.triggered_now)
+    sp_sooner = (
+        (not waiting_tool)
+        and (not sp_triggered)
+        and bool(sp.has_upcoming)
+        and sp.eta_sec is not None
+        and (not has_upcoming or ntc.eta_sec is None or float(sp.eta_sec) <= float(ntc.eta_sec))
+    )
     next_t_num = ntc.next_tool_number
     next_t_name = ntc.next_tool_name or "Manual Tool"
     next_op_name = _clean_op_display(ntc.next_op_name, fallback="Resume Pass")
@@ -1734,11 +1831,23 @@ def _render_view_clock(
     tc_wall_str = format_wall_clock_time(
         dt_now + timedelta(seconds=max(0.0, float(ntc.eta_sec or 0.0))), "12h"
     )
+    sp_wall_str = format_wall_clock_time(
+        dt_now + timedelta(seconds=max(0.0, float(sp.eta_sec or 0.0))), "12h"
+    )
 
     if waiting_tool:
         headline = "TOOL CHANGE REQUIRED NOW"
         clock_str = "00:00"
         wall_meta = f"PAUSED FOR TOOL SWAP  |  AS OF {now_wall_str}"
+    elif sp_triggered:
+        headline = "PAUSED AFTER OPERATION"
+        clock_str = "PAUSED"
+        done_op_lbl = _clean_op_display(sp.triggered_segment_name, fallback="Operation")
+        wall_meta = f"COMPLETED {done_op_lbl}  |  AS OF {now_wall_str}"
+    elif sp_sooner:
+        headline = "SCHEDULED PAUSE"
+        clock_str = format_duration_clock(sp.eta_sec)
+        wall_meta = f"PAUSE AT {sp_wall_str}  |  FINISH AT {done_wall_str}  |  AS OF {now_wall_str}"
     elif has_upcoming:
         headline = "NEXT TOOL CHANGE"
         clock_str = format_duration_clock(ntc.eta_sec)
@@ -1806,6 +1915,29 @@ def _render_view_clock(
         _draw_wrapped_fit(canvas, 48, by0 + 22, t_lbl, max_px=700, max_lines=2, preferred_scale=3, color=1, bold=True)
         sub = f"UPCOMING PASS: {next_op_name}   ({rem_swaps} swap{'s' if rem_swaps != 1 else ''} left)"
         _draw_text(canvas, 48, by0 + 104, _truncate_to_px(sub, 704, scale=2), scale=2, color=1)
+    elif sp_triggered:
+        _draw_rect(canvas, bx0, by0, bx1, by1, color=0)
+        _draw_rect(canvas, bx0 + 4, by0 + 4, bx1 - 4, by1 - 4, color=1, thickness=2)
+        done_op_lbl = _clean_op_display(sp.triggered_segment_name, fallback="Operation")
+        _draw_wrapped_fit(
+            canvas,
+            48,
+            by0 + 22,
+            f"PAUSED AFTER: {done_op_lbl}",
+            max_px=700,
+            max_lines=2,
+            preferred_scale=3,
+            color=1,
+            bold=True,
+        )
+        _draw_text(
+            canvas,
+            48,
+            by0 + 104,
+            _truncate_to_px("SPINDLE STOPPED & Z RETRACTED - RESUME OR ABORT", 704, scale=2),
+            scale=2,
+            color=1,
+        )
     elif sd_transfer is not None and sd_transfer.active:
         tool_by1 = 368
         _draw_rect(canvas, bx0, by0, bx1, tool_by1, color=0, thickness=2)
@@ -2068,7 +2200,17 @@ def _render_view_ops(
 
         dur_str = format_duration_clock(seg.scaled_remaining_sec) if not is_done else ""
         dur_w = _measure_text(dur_str, scale=2, bold=is_curr) if dur_str else 0
-        op_max_px = max(120, (774 - dur_w - 14) - 108) if dur_str else (774 - 108)
+        pause_armed = bool(getattr(seg, "pause_after", False))
+        badge_w = 0
+        if pause_armed:
+            p_lbl = "PAUSE"
+            badge_w = _measure_text(p_lbl, scale=1, bold=True) + 12
+            bx1 = (774 - dur_w - 8) if dur_str else 774
+            bx0 = bx1 - badge_w
+            _draw_rect(canvas, bx0, ry + 7, bx1, ry + 25, color=0)
+            _draw_text(canvas, bx0 + 6, ry + 12, p_lbl, scale=1, color=1, bold=True)
+            badge_w += 10
+        op_max_px = max(100, (774 - dur_w - badge_w - 14) - 108) if (dur_str or badge_w) else (774 - 108)
         op_name = _clean_op_display(seg.name, fallback=f"Pass {(seg.index or row_i) + 1}")
         _draw_text(
             canvas,
@@ -2476,6 +2618,9 @@ def _render_view_control(
     bat: int = -1,
     chg: int = 0,
     show_pos: int = 0,
+    qm_reason: Optional[str] = None,
+    fw_mismatch: bool = False,
+    scheduled_pause: Optional[ScheduledPauseInfo] = None,
 ) -> None:
     # Left Panel: `x = [18..392), y = [56..424)` (`374 px` wide)
     lx0, ly0, lx1, ly1 = 18, 56, 392, 424
@@ -2507,11 +2652,11 @@ def _render_view_control(
     active_tool_full = _resolve_active_tool_name(machine, job, segments, tools)
     cur_op_clean = _clean_op_display(job.current_op_name, fallback="Idle")
 
-    # Separate lines with generous vertical spacing so text NEVER collides or overflows `x=392`
+    # Separate lines with compact spacing so Pause-After-Op button fits cleanly at `y=[370..416)`
     _draw_text(
         canvas,
         32,
-        248,
+        244,
         _truncate_to_px(f"DONE: {overall_pct:0.1f}%  |  ELAP: {elap_str}", 342, medium_7x10=True, bold=True),
         scale=1,
         color=0,
@@ -2521,7 +2666,7 @@ def _render_view_control(
     _draw_text(
         canvas,
         32,
-        276,
+        264,
         _truncate_to_px(rem_line, 342, medium_7x10=True, bold=True),
         scale=1,
         color=0,
@@ -2531,7 +2676,7 @@ def _render_view_control(
     _draw_text(
         canvas,
         32,
-        304,
+        284,
         _truncate_to_px(f"UPDATED: {now_wall_str}", 342, medium_7x10=True, bold=True),
         scale=1,
         color=0,
@@ -2541,7 +2686,7 @@ def _render_view_control(
     _draw_wrapped_fit(
         canvas,
         32,
-        340,
+        306,
         active_tool_full,
         max_px=342,
         max_lines=1,
@@ -2552,7 +2697,7 @@ def _render_view_control(
     _draw_wrapped_fit(
         canvas,
         32,
-        376,
+        334,
         cur_op_clean,
         max_px=342,
         max_lines=1,
@@ -2569,8 +2714,9 @@ def _render_view_control(
     _draw_rect(canvas, rx0, ry0, rx1, 90, color=0)
     _draw_text(canvas, rx0 + 14, 66, "MACHINE CONTROLS", scale=2, color=1, bold=True)
 
-    is_paused = waiting_tool or state_up in ("HOLD", "PAUSE", "TOOL")
-    hold_sub = "CYCLE RESUME" if is_paused else "FEED HOLD"
+    is_paused = waiting_tool or state_up in ("HOLD", "PAUSE", "TOOL", "DOOR", "WAIT")
+    hold_title = "RESUME" if is_paused else "HOLD"
+    hold_sub = "CONTINUE CUT" if is_paused else "PAUSE FEED"
     feed_ov = int(round(machine.feed_override_pct or 100.0))
     spindle_ov = int(round(machine.spindle_override_pct or 100.0))
 
@@ -2579,12 +2725,29 @@ def _render_view_control(
         title: str,
         sublabel: Optional[str] = None,
         inverted: bool = False,
+        disabled: bool = False,
     ) -> None:
         bx0, by0, bx1, by1 = rect
         bcx = (bx0 + bx1) // 2
         bh = by1 - by0
         inner_w = (bx1 - bx0) - 12
-        if inverted:
+        if disabled:
+            _draw_rect(canvas, bx0, by0, bx1, by1, color=1)
+            # Checkerboard stippled 2px border so disabled button looks cleanly greyed out on 1-bit E-Ink
+            for px in range(bx0, bx1):
+                for t in range(2):
+                    if ((px + by0 + t) & 1) == 0:
+                        canvas[by0 + t, px] = 0
+                    if ((px + by1 - 1 - t) & 1) == 0:
+                        canvas[by1 - 1 - t, px] = 0
+            for py in range(by0, by1):
+                for t in range(2):
+                    if ((bx0 + t + py) & 1) == 0:
+                        canvas[py, bx0 + t] = 0
+                    if ((bx1 - 1 - t + py) & 1) == 0:
+                        canvas[py, bx1 - 1 - t] = 0
+            fg = 0
+        elif inverted:
             _draw_rect(canvas, bx0, by0, bx1, by1, color=0)
             _draw_rect(canvas, bx0 + 3, by0 + 3, bx1 - 3, by1 - 3, color=1, thickness=1)
             fg = 1
@@ -2593,9 +2756,19 @@ def _render_view_control(
             _draw_rect(canvas, bx0, by0, bx1, by1, color=0, thickness=2)
             fg = 0
 
-        title_fit = _truncate_to_px(title, inner_w, scale=2, bold=True)
+        title_fit = _truncate_to_px(title, inner_w, scale=2, bold=not disabled)
         if sublabel:
-            _draw_text(canvas, bcx, by0 + 14, title_fit, scale=2, color=fg, bold=True, align="center")
+            _draw_text(
+                canvas,
+                bcx,
+                by0 + 14,
+                title_fit,
+                scale=2,
+                color=fg,
+                bold=not disabled,
+                align="center",
+                grey=disabled,
+            )
             sub_med = _measure_text(sublabel, medium_7x10=True) <= inner_w
             _draw_text(
                 canvas,
@@ -2607,6 +2780,7 @@ def _render_view_control(
                 bold=False,
                 align="center",
                 medium_7x10=sub_med,
+                grey=disabled,
             )
         else:
             _draw_text(
@@ -2616,12 +2790,13 @@ def _render_view_control(
                 title_fit,
                 scale=2,
                 color=fg,
-                bold=True,
+                bold=not disabled,
                 align="center",
+                grey=disabled,
             )
 
-    # Row 1 (`y=98..162`): Left = HOLD / RESUME (suspend/resume); Right = ABORT (stop job)
-    _draw_cnc_button(CONTROL_HOLD_RECT, "HOLD / RESUME", sublabel=hold_sub, inverted=is_paused)
+    # Row 1 (`y=98..162`): Left = HOLD / RESUME (becomes RESUME when paused/held); Right = ABORT (stop job)
+    _draw_cnc_button(CONTROL_HOLD_RECT, hold_title, sublabel=hold_sub, inverted=is_paused)
     _draw_cnc_button(CONTROL_ABORT_RECT, "ABORT", sublabel="STOP JOB")
 
     # Row 2 (`y=174..238`): Feed Override (`-10%` | `FEED {feed_ov}% / RESET 100%` | `+10%`)
@@ -2634,14 +2809,43 @@ def _render_view_control(
     _draw_cnc_button(CONTROL_SPEED_RESET_RECT, f"SPEED {spindle_ov}%", sublabel="RESET 100%")
     _draw_cnc_button(CONTROL_SPEED_INC_RECT, "+10%")
 
-    # Row 4 (`y=326..390`): Left = JOG / MOVE; Right = UNLOCK (clear alarm)
-    _draw_cnc_button(CONTROL_JOG_RECT, "JOG / MOVE", sublabel="AXIS CONTROL")
+    # Row 4 (`y=326..390`): Left = QUICK MOVE (greyed out with reason when CNC not ready); Right = UNLOCK
+    if qm_reason:
+        _draw_cnc_button(CONTROL_JOG_RECT, "QUICK MOVE", sublabel=qm_reason, disabled=True)
+    else:
+        _draw_cnc_button(CONTROL_JOG_RECT, "QUICK MOVE")
     _draw_cnc_button(
         CONTROL_UNLOCK_RECT,
         "UNLOCK",
         sublabel="CLEAR ALARM",
         inverted=(state_up == "ALARM"),
     )
+
+    # Left panel bottom button (`x=[28..382), y=[370..416)`): Pause After Current Op toggle
+    sp = scheduled_pause or ScheduledPauseInfo()
+    sp_armed = bool(sp.current_op_armed)
+    sp_elig = bool(sp.current_op_eligible)
+    _draw_cnc_button(
+        (28, 370, 382, 416),
+        "PAUSE AFTER OP: ON" if sp_armed else "PAUSE AFTER OP",
+        sublabel="TAP TO CANCEL" if sp_armed else ("AUTO HOLD AT OP END" if sp_elig else "UNAVAILABLE FOR OP"),
+        inverted=sp_armed,
+        disabled=(not sp_armed and not sp_elig),
+    )
+
+    if fw_mismatch:
+        _draw_rect(canvas, rx0 + 10, 396, rx1 - 10, 418, color=0)
+        _draw_text(
+            canvas,
+            (rx0 + rx1) // 2,
+            402,
+            "FW OUTDATED - UPDATE XTEINK",
+            scale=1,
+            color=1,
+            bold=True,
+            align="center",
+            medium_7x10=True,
+        )
 
 
 # ----------------------------------------------------------------------------
@@ -2660,6 +2864,7 @@ def render_eink_canvas(
     cam_glare: int = 1,
     cam_poll: int = 0,
     camera_bitmap: Optional[np.ndarray] = None,
+    fw_mismatch: bool = False,
 ) -> np.ndarray:
     """
     Render an 800x480 1-bit monochrome (`uint8` `1=white`, `0=black`) Xteink X4
@@ -2730,6 +2935,7 @@ def render_eink_canvas(
             waiting_tool,
             dt_now,
             sd_transfer=st.sd_transfer,
+            scheduled_pause=st.scheduled_pause,
         )
     elif norm_view == "tools":
         _render_view_tools(canvas, job, ntc, tools, dt_now)
@@ -2758,6 +2964,9 @@ def render_eink_canvas(
             bat=int(bat),
             chg=int(chg),
             show_pos=int(show_pos),
+            qm_reason=_quick_move_block_reason(st),
+            fw_mismatch=fw_mismatch,
+            scheduled_pause=st.scheduled_pause,
         )
     else:
         _render_view_overview(
@@ -2772,6 +2981,7 @@ def render_eink_canvas(
             int(sel_op),
             dt_now,
             sd_transfer=st.sd_transfer,
+            scheduled_pause=st.scheduled_pause,
         )
 
     _draw_bottom_touch_tab_bar(canvas, active_tab=tab_idx)
@@ -2791,6 +3001,7 @@ def render_eink_raw_1bit(
     cam_glare: int = 1,
     cam_poll: int = 0,
     camera_bitmap: Optional[np.ndarray] = None,
+    fw_mismatch: bool = False,
 ) -> bytes:
     """
     Encode `800x480` 1-bit monochrome screen into exact 48,000 bytes (`800 * 480 // 8`)
@@ -2809,6 +3020,7 @@ def render_eink_raw_1bit(
         cam_glare=cam_glare,
         cam_poll=cam_poll,
         camera_bitmap=camera_bitmap,
+        fw_mismatch=fw_mismatch,
     )
     packed = np.packbits(canvas, axis=1, bitorder="big")
     raw = packed.tobytes()
@@ -4031,14 +4243,17 @@ def resolve_xteink_firmware_path(
     if spec is None:
         return None
     root = Path(firmware_dir).resolve() if firmware_dir is not None else XTEINK_FIRMWARE_DIR
-    candidates = (
-        root / "dist" / spec["filename"],
-        root / ".pio" / "build" / b / "firmware.bin",
-    )
-    for cand in candidates:
-        if cand.is_file() and cand.stat().st_size > 0:
-            return cand
-    return None
+    candidates = [
+        cand
+        for cand in (
+            root / ".pio" / "build" / b / "firmware.bin",
+            root / "dist" / spec["filename"],
+        )
+        if cand.is_file() and cand.stat().st_size > 0
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def resolve_xteink_crosspoint_dualboot_path(
@@ -4723,13 +4938,65 @@ def scan_xteink_usb_ports(now_epoch: Optional[float] = None) -> Dict[str, Any]:
     return summarize_xteink_usb_ports(raw_ports, now_epoch=now_ts)
 
 
-def _build_eink_headers(st: MonitorStatus | Mapping[str, Any]) -> Dict[str, str]:
+def _quick_move_block_reason(st: MonitorStatus) -> Optional[str]:
+    """Return short uppercase reason why Quick Move is blocked, or None when ready."""
+    if bool(st.jog_ok):
+        return None
+    if not st.connection.is_active:
+        return "OFFLINE"
+    st_up = str(st.machine.state or "").strip().upper()
+    if st_up == "ALARM":
+        return "UNLOCK FIRST"
+    if float(st.machine.rpm or 0.0) >= 10.0:
+        return "SPINDLE ON"
+    return "IDLE/HOLD ONLY"
+
+
+def _build_eink_headers(
+    st: MonitorStatus | Mapping[str, Any],
+    *,
+    expected_fw: Optional[str] = None,
+    fw_mismatch: bool = False,
+) -> Dict[str, str]:
+    from ..core.firmware_version import get_expected_firmware_version
+    from ..core.models import EXPECTED_FIRMWARE_VERSION, EXPECTED_FIRMWARE_VERSIONS
+
     st_model = MonitorStatus.ensure(st)
     conn = st_model.connection
     mach = st_model.machine
+    job = st_model.job
     ntc = st_model.next_tool_change
     z1_state = (mach.state or "Idle") if conn.is_active else "Disconnected"
     tc_wait = "1" if (ntc.waiting_now or mach.state.lower() == "tool") else "0"
+    qm_reason = _quick_move_block_reason(st_model)
+    default_xteink_fw = get_expected_firmware_version(
+        "xteink",
+        fallback=EXPECTED_FIRMWARE_VERSIONS.get("xteink", EXPECTED_FIRMWARE_VERSION),
+    )
+    job_active = bool(
+        conn.is_active
+        and job.loaded
+        and z1_state.lower() in ("run", "hold", "pause", "tool", "door")
+    )
+    remain_sec = (
+        int(round(max(0.0, float(job.scaled_remaining_sec))))
+        if (job_active and job.scaled_remaining_sec is not None)
+        else -1
+    )
+    tc_eta_sec = (
+        int(round(max(0.0, float(ntc.eta_sec))))
+        if (job_active and ntc.has_upcoming and ntc.eta_sec is not None)
+        else -1
+    )
+    sp = st_model.scheduled_pause
+    sp_eta_sec = (
+        int(round(max(0.0, float(sp.eta_sec))))
+        if (job_active and sp.has_upcoming and sp.eta_sec is not None)
+        else -1
+    )
+    elapsed_sec = int(round(max(0.0, float(mach.elapsed_sec or 0.0))))
+    job_title_clean = _clean_display_title(job.filename) if job.loaded else ""
+    job_title_hdr = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in job_title_clean).strip()[:48]
     return {
         **_NO_STORE_HEADERS,
         "X-Eink-Width": "800",
@@ -4737,8 +5004,25 @@ def _build_eink_headers(st: MonitorStatus | Mapping[str, Any]) -> Dict[str, str]
         "X-Eink-Format": "1bit-msb-white1",
         "X-Z1-State": z1_state,
         "X-Z1-Tool-Wait": tc_wait,
+        "X-Z1-Jog-Ok": "0" if qm_reason else "1",
+        "X-Z1-Jog-Reason": qm_reason or "",
+        "X-Z1-Expected-FW": str(expected_fw or default_xteink_fw),
+        "X-Z1-FW-Mismatch": "1" if fw_mismatch else "0",
         "X-Z1-Op-Count": str(len(st_model.segments)),
         "X-Z1-Tool-Count": str(len(st_model.tools)),
+        "X-Z1-Remain-Sec": str(remain_sec),
+        "X-Z1-Tc-Eta-Sec": str(tc_eta_sec),
+        "X-Z1-Tc-Has": "1" if (job_active and ntc.has_upcoming) else "0",
+        "X-Z1-Sp-Has": "1" if (job_active and sp.has_upcoming) else "0",
+        "X-Z1-Sp-Eta-Sec": str(sp_eta_sec),
+        "X-Z1-Sp-Wait": "1" if sp.triggered_now else "0",
+        "X-Z1-Sp-Cur": "1" if sp.current_op_armed else "0",
+        "X-Z1-Sp-Cur-Ok": "1" if sp.current_op_eligible else "0",
+        "X-Z1-Elapsed-Sec": str(elapsed_sec),
+        "X-Z1-Job-Active": "1" if job_active else "0",
+        "X-Z1-Pct": str(max(0, min(100, int(round(float(job.overall_pct or 0.0)))))),
+        "X-Z1-Sd-Transfer": "1" if (st_model.sd_transfer and st_model.sd_transfer.active) else "0",
+        "X-Z1-Job-Name": job_title_hdr,
     }
 
 
@@ -4832,6 +5116,20 @@ def create_xteink_eink_router(
             if normalize_eink_view(view) == "camera"
             else None
         )
+        fw_hdr = (request.headers.get("x-z1-fw-version") or "").strip()
+        dev_hdr = (request.headers.get("x-z1-device") or "").strip()
+        is_device_poll = (request.headers.get("x-z1-ui") == "0") or bool(fw_hdr) or bool(dev_hdr)
+        fw_mismatch = False
+        expected_fw = None
+        if is_device_poll:
+            client_ip = request.client.host if request.client else ""
+            info = svc.record_companion_client(
+                device=dev_hdr or "xteink",
+                fw_version=fw_hdr or None,
+                client_ip=client_ip,
+            )
+            fw_mismatch = info.mismatch
+            expected_fw = info.expected_version
         raw_bytes = render_eink_raw_1bit(
             st,
             view=view,
@@ -4845,11 +5143,12 @@ def create_xteink_eink_router(
             cam_glare=clamped_glare,
             cam_poll=clamped_poll,
             camera_bitmap=cam_bmp,
+            fw_mismatch=fw_mismatch,
         )
         return Response(
             content=raw_bytes,
             media_type="application/octet-stream",
-            headers=_build_eink_headers(st),
+            headers=_build_eink_headers(st, expected_fw=expected_fw, fw_mismatch=fw_mismatch),
         )
 
     @router.get("/api/monitor/xteink/firmware-info")

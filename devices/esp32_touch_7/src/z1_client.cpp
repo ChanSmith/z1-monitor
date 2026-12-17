@@ -120,8 +120,18 @@ bool parseSummaryPayload(const String& body, uint32_t nowMs) {
   if (doc["jog_ok"].is<bool>()) {
     g_state.jogOk = doc["jog_ok"].as<bool>();
   } else {
-    g_state.jogOk = g_state.machineConnected &&
-                    (g_state.state == "Idle" || g_state.state == "Check" || g_state.state == "Jog");
+    const int rpmVal = doc["rpm"] | 0;
+    g_state.jogOk = g_state.machineConnected && rpmVal < 10 &&
+                    (g_state.state.equalsIgnoreCase("Idle") ||
+                     g_state.state.equalsIgnoreCase("Check") ||
+                     g_state.state.equalsIgnoreCase("Jog") ||
+                     g_state.state.equalsIgnoreCase("Hold") ||
+                     g_state.state.equalsIgnoreCase("Pause"));
+  }
+  if (doc["fw"].is<const char*>()) {
+    g_state.expectedFwVersion = String(doc["fw"].as<const char*>());
+    g_state.fwMismatch = !g_state.expectedFwVersion.isEmpty() &&
+                         !g_state.expectedFwVersion.equalsIgnoreCase(kFirmwareVersion);
   }
   g_state.pct = doc["pct"] | 0;
   if (g_state.pct < 0) g_state.pct = 0;
@@ -146,6 +156,14 @@ bool parseSummaryPayload(const String& body, uint32_t nowMs) {
   g_state.tcTool = doc["tc_t"] | 0;
   g_state.tcName = String(doc["tc_name"] | "");
   g_state.tcLeft = doc["tc_left"] | 0;
+
+  g_state.spHas = doc["sp_has"] | false;
+  g_state.spEtaSec = doc["sp_eta"] | 0;
+  g_state.spCur = doc["sp_cur"] | false;
+  g_state.spCurOk = doc["sp_cur_ok"] | false;
+  g_state.spWait = doc["sp_wait"] | false;
+  g_state.spSeg = doc["sp_seg"] | -1;
+  g_state.spOp = String(doc["sp_op"] | "");
 
   g_state.wx = doc["wx"] | 0.0f;
   g_state.wy = doc["wy"] | 0.0f;
@@ -186,14 +204,19 @@ bool parseSummaryPayload(const String& body, uint32_t nowMs) {
 
   g_state.ops.clear();
   if (doc["ops"].is<JsonArrayConst>()) {
+    int fallbackIdx = 0;
     for (JsonObjectConst item : doc["ops"].as<JsonArrayConst>()) {
       OpItem oi;
+      oi.index = item["i"] | fallbackIdx;
       oi.tool = item["t"] | 0;
       oi.name = String(item["name"] | "");
       oi.etaSec = item["eta"] | 0;
       oi.done = item["done"] | false;
       oi.active = item["active"] | false;
+      oi.pauseAfter = item["pa"] | false;
+      oi.pauseEligible = item["pe"] | false;
       g_state.ops.push_back(oi);
+      ++fallbackIdx;
     }
   }
 
@@ -329,6 +352,8 @@ bool pollSummaryNow(uint32_t nowMs) {
     return false;
   }
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
   http.addHeader("X-Z1-Notify-Port", String(kNotifyUdpPort));
 
   const int code = http.GET();
@@ -374,6 +399,8 @@ bool sendMachineAction(const char* apiAction, String& msgOut) {
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
 
   String payload = String("{\"action\":\"") + apiAction + "\"}";
   const int code = http.POST(payload);
@@ -419,6 +446,8 @@ bool sendJog(bool hasDx, float dx, bool hasDy, float dy, bool hasDz, float dz,
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
 
   const int code = http.POST(payload);
   http.end();
@@ -431,7 +460,7 @@ bool sendJog(bool hasDx, float dx, bool hasDy, float dy, bool hasDz, float dz,
     return true;
   }
   if (code == 409) {
-    msgOut = "IDLE ONLY";
+    msgOut = "IDLE/HOLD ONLY";
     return false;
   }
   msgOut = String("HTTP ") + String(code);
@@ -465,6 +494,8 @@ bool sendGoto(bool hasX, float x, bool hasY, float y, bool hasZ, float z,
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
 
   const int code = http.POST(payload);
   http.end();
@@ -475,7 +506,53 @@ bool sendGoto(bool hasX, float x, bool hasY, float y, bool hasZ, float z,
     return true;
   }
   if (code == 409) {
-    msgOut = "IDLE ONLY";
+    msgOut = "IDLE/HOLD ONLY";
+    return false;
+  }
+  msgOut = String("HTTP ") + String(code);
+  return false;
+}
+
+bool sendQuickMove(const char* target, String& msgOut) {
+  const String base = buildBaseUrl();
+  if (!isWifiConnected() || base.isEmpty()) {
+    msgOut = "OFFLINE";
+    return false;
+  }
+  if (!target || !target[0]) {
+    msgOut = "INVALID TARGET";
+    return false;
+  }
+
+  JsonDocument doc;
+  doc["action"] = "quick_move";
+  doc["target"] = target;
+  String payload;
+  serializeJson(doc, payload);
+
+  HTTPClient http;
+  http.setReuse(false);
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
+  if (!http.begin(base + "/api/monitor/machine-action")) {
+    msgOut = "CONNECT ERR";
+    return false;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
+
+  const int code = http.POST(payload);
+  http.end();
+
+  if (code == 200) {
+    msgOut = "OK";
+    pollSummaryNow(millis());
+    return true;
+  }
+  if (code == 409) {
+    msgOut = "IDLE/HOLD ONLY";
     return false;
   }
   msgOut = String("HTTP ") + String(code);
@@ -499,6 +576,8 @@ bool fetchPreviewBitmapNow() {
     return false;
   }
   http.addHeader("X-Z1-UI", "0");
+  http.addHeader("X-Z1-FW-Version", kFirmwareVersion);
+  http.addHeader("X-Z1-Device", "touch7");
   const int code = http.GET();
   if (code != 200) {
     http.end();
@@ -548,6 +627,9 @@ bool tickLocal1Hz(uint32_t nowMs) {
     }
     if (g_state.tcHas && g_state.tcEtaSec > 0) {
       g_state.tcEtaSec = (g_state.tcEtaSec > step) ? (g_state.tcEtaSec - step) : 0;
+    }
+    if (g_state.spHas && g_state.spEtaSec > 0) {
+      g_state.spEtaSec = (g_state.spEtaSec > step) ? (g_state.spEtaSec - step) : 0;
     }
   }
   return true;

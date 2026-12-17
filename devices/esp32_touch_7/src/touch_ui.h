@@ -20,6 +20,7 @@ enum class UiActionType : uint8_t {
   MachineAction,
   JogMove,
   GotoMove,
+  QuickMove,
   CameraOptionsChanged,
   CameraReconnect,
 };
@@ -28,6 +29,8 @@ struct UiAction {
   UiActionType type = UiActionType::None;
   const char* apiAction = nullptr; // Used when type == MachineAction
   const char* buttonId = nullptr;  // Highlighted button ID
+  const char* quickMoveTarget = nullptr; // Used when type == QuickMove
+  const char* quickMoveLabel = nullptr;  // Toast label for QuickMove
   bool hasX = false;
   bool hasY = false;
   bool hasZ = false;
@@ -56,6 +59,7 @@ struct UiContext {
   uint32_t lastJoyPulseMs = 0;
   uint32_t lastManualJogMs = 0;
   bool keypadOpen = false;
+  bool quickMoveOpen = false;
   uint8_t keypadAxis = 0;          // 0 = X, 1 = Y, 2 = Z
   bool keypadRelative = false;     // false = ABS (GOTO), true = REL (MOVE BY)
   String keypadText;

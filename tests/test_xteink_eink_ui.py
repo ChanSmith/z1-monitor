@@ -276,12 +276,21 @@ def test_control_tab_hitbox_contract_and_no_duplicate_battery() -> None:
     # Right panel header [56:90, 408:782] must be identical regardless of bat (battery moved to top header)
     assert np.array_equal(cv_no_bat[56:90, 408:782], cv_with_bat[56:90, 408:782])
 
-    # Every button border in CONTROL_BUTTON_RECTS must be drawn crisply in black with clean inner padding
+    # Every button border in CONTROL_BUTTON_RECTS must be drawn cleanly with inner padding
+    # (Button 8 = QUICK MOVE is stipple-greyed when jog_ok is False during active Run, and solid when jog_ok is True)
     for idx, (bx0, by0, bx1, by1) in enumerate(CONTROL_BUTTON_RECTS):
-        assert np.all(cv_with_bat[by0 : by0 + 2, bx0:bx1] == 0), f"Button {idx} missing top border"
-        assert np.all(cv_with_bat[by1 - 2 : by1, bx0:bx1] == 0), f"Button {idx} missing bottom border"
-        assert np.all(cv_with_bat[by0:by1, bx0 : bx0 + 2] == 0), f"Button {idx} missing left border"
-        assert np.all(cv_with_bat[by0:by1, bx1 - 2 : bx1] == 0), f"Button {idx} missing right border"
+        if idx == 8 and not st.jog_ok:
+            assert 0.40 <= float(np.mean(cv_with_bat[by0 : by0 + 2, bx0:bx1] == 0)) <= 0.60, (
+                "Disabled QUICK MOVE top border should be stippled grey"
+            )
+            assert 0.40 <= float(np.mean(cv_with_bat[by1 - 2 : by1, bx0:bx1] == 0)) <= 0.60, (
+                "Disabled QUICK MOVE bottom border should be stippled grey"
+            )
+        else:
+            assert np.all(cv_with_bat[by0 : by0 + 2, bx0:bx1] == 0), f"Button {idx} missing top border"
+            assert np.all(cv_with_bat[by1 - 2 : by1, bx0:bx1] == 0), f"Button {idx} missing bottom border"
+            assert np.all(cv_with_bat[by0:by1, bx0 : bx0 + 2] == 0), f"Button {idx} missing left border"
+            assert np.all(cv_with_bat[by0:by1, bx1 - 2 : bx1] == 0), f"Button {idx} missing right border"
         # Clean white inner margin just inside left/right borders (zero text overflow)
         assert int(np.count_nonzero(cv_with_bat[by0 + 2 : by1 - 2, bx0 + 2 : bx0 + 5] == 0)) == 0, (
             f"Button {idx} text collided with left border"
@@ -289,6 +298,14 @@ def test_control_tab_hitbox_contract_and_no_duplicate_battery() -> None:
         assert int(np.count_nonzero(cv_with_bat[by0 + 2 : by1 - 2, bx1 - 5 : bx1 - 2] == 0)) == 0, (
             f"Button {idx} text collided with right border"
         )
+
+    # When jog_ok=True, QUICK MOVE button (Button 8) must render with crisp solid black borders
+    st_jog = _make_stress_status(state="Hold")
+    st_jog.jog_ok = True
+    cv_jog = render_eink_canvas(st_jog, view="control", bat=84, chg=1, show_pos=0, now_epoch=fixed_epoch)
+    jx0, jy0, jx1, jy1 = CONTROL_JOG_RECT
+    assert np.all(cv_jog[jy0 : jy0 + 2, jx0:jx1] == 0), "Enabled QUICK MOVE missing solid top border"
+    assert np.all(cv_jog[jy1 - 2 : jy1, jx0:jx1] == 0), "Enabled QUICK MOVE missing solid bottom border"
 
     # Clean white gutters between rows y=[162..174), y=[238..250) and override columns x=[486..494), x=[696..704)
     assert int(np.count_nonzero(cv_with_bat[162:174, 418:772] == 0)) == 0, "CONTROL row 1-2 gutter overflow"

@@ -173,6 +173,7 @@ class MachineTelemetry:
     est_sec_reported: Optional[float] = None
     model_id: Optional[int] = None
     blowing_mode: bool = False
+    light_on: Optional[bool] = None
 
     def __post_init__(self) -> None:
         self.wpos = _coerce_xyz(self.wpos)
@@ -199,6 +200,7 @@ class MachineTelemetry:
             "est_sec_reported": self.est_sec_reported,
             "model_id": self.model_id,
             "blowing_mode": bool(self.blowing_mode),
+            "light_on": self.light_on,
         }
 
     @classmethod
@@ -208,6 +210,7 @@ class MachineTelemetry:
         raw_act = data.get("active_tool")
         raw_fov = data.get("feed_override_pct")
         raw_sov = data.get("spindle_override_pct")
+        raw_light = data.get("light_on")
         return cls(
             state=str(data.get("state") or "Idle"),
             active_tool=int(raw_act) if raw_act is not None else -1,
@@ -228,6 +231,7 @@ class MachineTelemetry:
             est_sec_reported=_opt_float(data.get("est_sec_reported")),
             model_id=_opt_int(data.get("model_id")),
             blowing_mode=bool(data.get("blowing_mode", False)),
+            light_on=None if raw_light is None else bool(raw_light),
         )
 
     @classmethod
@@ -384,6 +388,68 @@ class NextToolChange:
 
 
 @dataclass
+class ScheduledPauseInfo:
+    armed_segments: List[int] = field(default_factory=list)
+    has_upcoming: bool = False
+    current_op_armed: bool = False
+    current_op_eligible: bool = False
+    next_segment_index: Optional[int] = None
+    next_segment_name: Optional[str] = None
+    next_op_after_pause: Optional[str] = None
+    at_line: Optional[int] = None
+    eta_sec: Optional[float] = None
+    triggered_now: bool = False
+    triggered_segment_index: Optional[int] = None
+    triggered_segment_name: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "armed_segments": [int(i) for i in self.armed_segments],
+            "has_upcoming": bool(self.has_upcoming),
+            "current_op_armed": bool(self.current_op_armed),
+            "current_op_eligible": bool(self.current_op_eligible),
+            "next_segment_index": self.next_segment_index,
+            "next_segment_name": self.next_segment_name,
+            "next_op_after_pause": self.next_op_after_pause,
+            "at_line": self.at_line,
+            "eta_sec": self.eta_sec,
+            "triggered_now": bool(self.triggered_now),
+            "triggered_segment_index": self.triggered_segment_index,
+            "triggered_segment_name": self.triggered_segment_name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Mapping[str, Any]]) -> ScheduledPauseInfo:
+        if not data:
+            return cls()
+        raw_armed = data.get("armed_segments") or []
+        return cls(
+            armed_segments=sorted({int(i) for i in raw_armed if i is not None}),
+            has_upcoming=bool(data.get("has_upcoming", False)),
+            current_op_armed=bool(data.get("current_op_armed", False)),
+            current_op_eligible=bool(data.get("current_op_eligible", False)),
+            next_segment_index=_opt_int(data.get("next_segment_index")),
+            next_segment_name=_opt_str(data.get("next_segment_name")),
+            next_op_after_pause=_opt_str(data.get("next_op_after_pause")),
+            at_line=_opt_int(data.get("at_line")),
+            eta_sec=_opt_float(data.get("eta_sec")),
+            triggered_now=bool(data.get("triggered_now", False)),
+            triggered_segment_index=_opt_int(data.get("triggered_segment_index")),
+            triggered_segment_name=_opt_str(data.get("triggered_segment_name")),
+        )
+
+    @classmethod
+    def ensure(cls, value: ScheduledPauseInfo | Mapping[str, Any] | None) -> ScheduledPauseInfo:
+        if isinstance(value, cls):
+            return value
+        if value is None:
+            return cls()
+        if isinstance(value, Mapping):
+            return cls.from_dict(value)
+        raise TypeError(f"Expected ScheduledPauseInfo or Mapping, got {type(value)!r}")
+
+
+@dataclass
 class SegmentProgress:
     index: int = 0
     name: str = ""
@@ -402,6 +468,8 @@ class SegmentProgress:
     scaled_remaining_sec: float = 0.0
     progress_pct: float = 0.0
     status: str = "upcoming"
+    pause_after: bool = False
+    pause_after_eligible: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -422,6 +490,8 @@ class SegmentProgress:
             "scaled_remaining_sec": self.scaled_remaining_sec,
             "progress_pct": self.progress_pct,
             "status": self.status,
+            "pause_after": bool(self.pause_after),
+            "pause_after_eligible": bool(self.pause_after_eligible),
         }
 
     @classmethod
@@ -451,6 +521,8 @@ class SegmentProgress:
             scaled_remaining_sec=float(data.get("scaled_remaining_sec") or 0.0),
             progress_pct=float(data.get("progress_pct") or 0.0),
             status=str(data.get("status") or "upcoming"),
+            pause_after=bool(data.get("pause_after", False)),
+            pause_after_eligible=bool(data.get("pause_after_eligible", False)),
         )
 
     @classmethod
@@ -598,6 +670,7 @@ class TimelineEvaluation:
     active_tool_name: str = ""
     feed_scale: float = 1.0
     next_tool_change: NextToolChange = field(default_factory=NextToolChange)
+    scheduled_pause: ScheduledPauseInfo = field(default_factory=ScheduledPauseInfo)
     segments: List[SegmentProgress] = field(default_factory=list)
     tools: List[ToolStageProgress] = field(default_factory=list)
 
@@ -615,6 +688,7 @@ class TimelineEvaluation:
             "active_tool_name": self.active_tool_name,
             "feed_scale": self.feed_scale,
             "next_tool_change": self.next_tool_change.to_dict(),
+            "scheduled_pause": self.scheduled_pause.to_dict(),
             "segments": [s.to_dict() for s in self.segments],
             "tools": [t.to_dict() for t in self.tools],
         }
@@ -913,6 +987,57 @@ class SdJobVerification:
         raise TypeError(f"Expected SdJobVerification or Mapping, got {type(value)!r}")
 
 
+EXPECTED_FIRMWARE_VERSION: str = "1.1.0"
+EXPECTED_XTEINK_FIRMWARE_VERSION: str = "1.2.0"
+EXPECTED_FIRMWARE_VERSIONS: Dict[str, str] = {
+    "xteink": EXPECTED_XTEINK_FIRMWARE_VERSION,
+    "x4pro": EXPECTED_XTEINK_FIRMWARE_VERSION,
+    "x4c": EXPECTED_XTEINK_FIRMWARE_VERSION,
+    "x4": EXPECTED_XTEINK_FIRMWARE_VERSION,
+    "touch7": EXPECTED_FIRMWARE_VERSION,
+    "waveshare_s3_touch_7": EXPECTED_FIRMWARE_VERSION,
+    "pendant": EXPECTED_FIRMWARE_VERSION,
+    "esp32s3_pendant": EXPECTED_FIRMWARE_VERSION,
+}
+
+
+@dataclass
+class CompanionClientInfo:
+    device: str = "unknown"
+    ip: str = ""
+    fw_version: str = "legacy"
+    expected_version: str = EXPECTED_FIRMWARE_VERSION
+    mismatch: bool = False
+    last_seen_epoch: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "device": self.device,
+            "ip": self.ip,
+            "fw_version": self.fw_version,
+            "expected_version": self.expected_version,
+            "mismatch": bool(self.mismatch),
+            "last_seen_epoch": round(float(self.last_seen_epoch or 0.0), 1),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CompanionClientInfo:
+        return cls(
+            device=str(data.get("device") or "unknown"),
+            ip=str(data.get("ip") or ""),
+            fw_version=str(data.get("fw_version") or "legacy"),
+            expected_version=str(data.get("expected_version") or EXPECTED_FIRMWARE_VERSION),
+            mismatch=bool(data.get("mismatch", False)),
+            last_seen_epoch=float(data.get("last_seen_epoch") or 0.0),
+        )
+
+    @classmethod
+    def ensure(cls, item: CompanionClientInfo | Mapping[str, Any]) -> CompanionClientInfo:
+        if isinstance(item, cls):
+            return item
+        return cls.from_dict(item)
+
+
 @dataclass
 class MonitorStatus:
     connection: ConnectionStatus = field(default_factory=ConnectionStatus)
@@ -922,12 +1047,15 @@ class MonitorStatus:
     registered_jobs: List[RegisteredJobSummary] = field(default_factory=list)
     demo: DemoStatus = field(default_factory=DemoStatus)
     next_tool_change: NextToolChange = field(default_factory=NextToolChange)
+    scheduled_pause: ScheduledPauseInfo = field(default_factory=ScheduledPauseInfo)
     segments: List[SegmentProgress] = field(default_factory=list)
     tools: List[ToolStageProgress] = field(default_factory=list)
     lan_urls: CompanionLinks = field(default_factory=CompanionLinks)
     companion: CompanionLinks = field(default_factory=CompanionLinks)
     sd_transfer: SdTransferProgress = field(default_factory=SdTransferProgress)
     jog_ok: bool = False
+    expected_firmware_version: str = EXPECTED_FIRMWARE_VERSION
+    companion_clients: List[CompanionClientInfo] = field(default_factory=list)
 
     @property
     def available_jobs(self) -> List[RegisteredJobSummary]:
@@ -944,12 +1072,15 @@ class MonitorStatus:
             "available_jobs": list(reg_dicts),
             "demo": self.demo.to_dict(),
             "next_tool_change": self.next_tool_change.to_dict(),
+            "scheduled_pause": self.scheduled_pause.to_dict(),
             "segments": [s.to_dict() for s in self.segments],
             "tools": [t.to_dict() for t in self.tools],
             "lan_urls": self.lan_urls.to_dict(),
             "companion": self.companion.to_dict(),
             "sd_transfer": self.sd_transfer.to_dict(),
             "jog_ok": bool(self.jog_ok),
+            "expected_firmware_version": str(self.expected_firmware_version or EXPECTED_FIRMWARE_VERSION),
+            "companion_clients": [c.to_dict() for c in self.companion_clients],
         }
 
     @classmethod
@@ -969,12 +1100,19 @@ class MonitorStatus:
             registered_jobs=[RegisteredJobSummary.ensure(j) for j in (raw_jobs or [])],
             demo=DemoStatus.ensure(data.get("demo")),
             next_tool_change=NextToolChange.ensure(data.get("next_tool_change")),
+            scheduled_pause=ScheduledPauseInfo.ensure(data.get("scheduled_pause")),
             segments=[SegmentProgress.ensure(s) for s in (data.get("segments") or [])],
             tools=[ToolStageProgress.ensure(t) for t in (data.get("tools") or [])],
             lan_urls=lan_links,
             companion=comp_links,
             sd_transfer=SdTransferProgress.ensure(data.get("sd_transfer")),
             jog_ok=bool(data.get("jog_ok", False)),
+            expected_firmware_version=str(
+                data.get("expected_firmware_version") or EXPECTED_FIRMWARE_VERSION
+            ),
+            companion_clients=[
+                CompanionClientInfo.ensure(c) for c in (data.get("companion_clients") or [])
+            ],
         )
 
     @classmethod
@@ -1322,6 +1460,7 @@ __all__ = [
     "PluginHubDetails",
     "PluginHubEntry",
     "RegisteredJobSummary",
+    "ScheduledPauseInfo",
     "SdJobVerification",
     "SdTransferProgress",
     "SegmentProgress",

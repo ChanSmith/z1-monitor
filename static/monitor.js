@@ -191,6 +191,9 @@ const state = {
   camEnabled: false,
   camEnhance: false,
   camZoom2x: false,
+  camZoom: 1.0,
+  camPanX: 0.0,
+  camPanY: 0.0,
   camStreamState: "off",
   camWidth: 0,
   camHeight: 0,
@@ -209,8 +212,10 @@ const state = {
   ctrlGotoOpen: false,
   ctrlGotoAxis: "X",
   ctrlGotoMode: "abs",
+  ctrlQuickMoveOpen: false,
   ctrlToastTimerId: null,
   ctrlJogInFlight: false,
+  ctrlLightBusy: false,
   ctrlFastPollTimerId: null,
   ctrlXyPointerId: null,
   ctrlXyTimerId: null,
@@ -474,17 +479,34 @@ function updateSoundButtonUi() {
 function triggerToolChangeAlertIfNeeded(status) {
   const mach = status?.machine || {};
   const ntc = status?.next_tool_change || {};
+  const sp = status?.scheduled_pause || {};
   const isWaitingTool = mach.state === "Tool" || Boolean(ntc.waiting_now);
+  const isScheduledPauseTriggered = !isWaitingTool && Boolean(sp.triggered_now);
 
-  if (!isWaitingTool) {
+  if (!isWaitingTool && !isScheduledPauseTriggered) {
     state.lastAlertSignature = null;
     state.mutedAlertSignature = null;
     return;
   }
 
-  const toolNum = ntc.next_tool_number ?? mach.target_tool ?? mach.active_tool ?? "?";
-  const toolName = ntc.next_tool_name || (toolNum === 0 ? "Wireless Probe" : `Tool T${toolNum}`);
-  const sig = `${status?.job?.filename || "job"}:T${toolNum}:L${ntc.at_line ?? 0}`;
+  let sig;
+  let notifTitle;
+  let notifBody;
+  let notifTag;
+  if (isWaitingTool) {
+    const toolNum = ntc.next_tool_number ?? mach.target_tool ?? mach.active_tool ?? "?";
+    const toolName = ntc.next_tool_name || (toolNum === 0 ? "Wireless Probe" : `Tool T${toolNum}`);
+    sig = `${status?.job?.filename || "job"}:T${toolNum}:L${ntc.at_line ?? 0}`;
+    notifTitle = `🔧 Makera Z1 — Insert T${toolNum}`;
+    notifBody = `${toolName}${ntc.next_op_name ? ` · Next: ${ntc.next_op_name}` : ""}`;
+    notifTag = "z1-tool-change";
+  } else {
+    const spName = sp.triggered_segment_name || `Op ${(sp.triggered_segment_index ?? 0) + 1}`;
+    sig = `sp:${status?.job?.filename || "job"}:S${sp.triggered_segment_index ?? 0}`;
+    notifTitle = "⏸ Makera Z1 — Paused After Op";
+    notifBody = `Completed ${spName} · Spindle stopped & Z retracted. Inspect to Resume or Abort.`;
+    notifTag = "z1-scheduled-pause";
+  }
 
   const isNewSwap = state.lastAlertSignature !== sig;
   if (isNewSwap) {
@@ -497,9 +519,9 @@ function triggerToolChangeAlertIfNeeded(status) {
 
     if ("Notification" in window && Notification.permission === "granted") {
       try {
-        new Notification(`🔧 Makera Z1 — Insert T${toolNum}`, {
-          body: `${toolName}${ntc.next_op_name ? ` · Next: ${ntc.next_op_name}` : ""}`,
-          tag: "z1-tool-change",
+        new Notification(notifTitle, {
+          body: notifBody,
+          tag: notifTag,
           renotify: true,
         });
       } catch (_) {}
@@ -1229,12 +1251,17 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
   const mach = status.machine || {};
   const job = status.job || {};
   const ntc = status.next_tool_change || {};
+  const sp = status.scheduled_pause || {};
   const segs = Array.isArray(status.segments) ? status.segments : [];
   const { displayedElapsed, effectiveDeltaSec } =
     precomputedTimings || resolveMonotonicTimings(status, liveDeltaSec);
 
   const isWaitingTool = mach.state === "Tool" || Boolean(ntc.waiting_now);
+  const isSpTriggered = !isWaitingTool && Boolean(sp.triggered_now);
   const hasUpcoming = Boolean(ntc.has_upcoming);
+  const hasUpcomingSp = Boolean(sp.has_upcoming && sp.eta_sec !== null && sp.eta_sec !== undefined);
+  const spSoonerThanTc =
+    hasUpcomingSp && (!hasUpcoming || ntc.eta_sec === null || ntc.eta_sec === undefined || Number(sp.eta_sec) <= Number(ntc.eta_sec));
   const jobLoaded = Boolean(job.loaded);
   const jobTitle = getJobDisplayTitle(job);
 
@@ -1278,6 +1305,48 @@ function renderHeroAndTelemetry(status, liveDeltaSec, precomputedTimings = null)
       ? `Upcoming Pass: ${ntc.next_op_name}`
       : "Waiting for manual tool swap confirmation";
     els.heroLineTarget.textContent = ntc.at_line ? `Paused at G-code Line #${ntc.at_line}` : "";
+  } else if (isSpTriggered) {
+    els.heroCard.classList.add("is-tool-alert");
+    const doneOp = sp.triggered_segment_name || `Op ${(sp.triggered_segment_index ?? 0) + 1}`;
+    const nextSeg = segs[(sp.triggered_segment_index ?? -1) + 1];
+    els.heroAlertText.textContent = `⏸ PAUSED AFTER OP — ${doneOp} Complete`;
+    els.heroEyebrow.textContent = "SCHEDULED PAUSE TRIGGERED";
+    els.heroCountdown.textContent = "PAUSED";
+    els.heroEtaClock.textContent =
+      `Spindle stopped & Z retracted after ${doneOp} · Inspect workpiece, then Resume or Abort.`;
+    els.heroToolBadge.textContent = "AUTO HOLD";
+    const armedLeft = Array.isArray(sp.armed_segments) ? sp.armed_segments.length : 0;
+    els.heroRemainingSwaps.textContent =
+      armedLeft > 0
+        ? `+${armedLeft} more pause${armedLeft === 1 ? "" : "s"} armed`
+        : hasUpcoming
+          ? `${Number(ntc.remaining_tool_changes || 1)} tool swap${Number(ntc.remaining_tool_changes || 1) === 1 ? "" : "s"} left`
+          : "Inspect to Resume or Abort";
+    els.heroToolName.textContent = `Completed: ${doneOp}`;
+    els.heroNextOpName.textContent = nextSeg?.name
+      ? `Stopped before: ${nextSeg.name}`
+      : "Waiting for Resume or Abort";
+    els.heroLineTarget.textContent = mach.played_lines ? `Held at G-code Line #${mach.played_lines}` : "";
+  } else if (jobLoaded && spSoonerThanTc) {
+    const rawSpEta = clampSteadyCountdown(sp.eta_sec, effectiveDeltaSec, status, "heroCountdownCeilSec");
+    if (rawSpEta <= 60 && mach.state === "Run") {
+      els.heroCard.classList.add("is-upcoming-soon");
+    }
+    const armedCount = Array.isArray(sp.armed_segments) ? sp.armed_segments.length : 1;
+    const spOpName = sp.next_segment_name || `Op ${(sp.next_segment_index ?? 0) + 1}`;
+    els.heroEyebrow.textContent = "SCHEDULED PAUSE IN";
+    els.heroCountdown.textContent = formatDuration(rawSpEta);
+    const clockStr = mach.state === "Run" ? formatClockEta(rawSpEta) : "";
+    els.heroEtaClock.textContent = clockStr
+      ? `Auto-pause at ~${clockStr} after ${spOpName} (scaled by F ${Math.round(mach.feed_override_pct || 100)}%)`
+      : `Paused / Idle · ${formatDuration(rawSpEta)} of cutting before scheduled pause`;
+    els.heroToolBadge.textContent = "⏸ AUTO PAUSE";
+    els.heroRemainingSwaps.textContent = `${armedCount} scheduled pause${armedCount === 1 ? "" : "s"} armed`;
+    els.heroToolName.textContent = `Pause After: ${spOpName}`;
+    els.heroNextOpName.textContent = sp.next_op_after_pause
+      ? `Stops Before: ${sp.next_op_after_pause}`
+      : "Will hold with spindle off & Z retracted";
+    els.heroLineTarget.textContent = sp.at_line ? `Triggers at G-code Line #${sp.at_line}` : "";
   } else if (jobLoaded && hasUpcoming) {
     const rawEta = clampSteadyCountdown(ntc.eta_sec, effectiveDeltaSec, status, "heroCountdownCeilSec");
     if (rawEta <= 60 && mach.state === "Run") {
@@ -1460,6 +1529,7 @@ function renderTimelineAndSegments(status, liveDeltaSec, precomputedTimings = nu
     if (segEl) {
       segEl.classList.remove("seg-completed", "seg-active", "seg-waiting_tool", "seg-upcoming");
       segEl.classList.add(`seg-${s.status || "upcoming"}`);
+      segEl.classList.toggle("has-pause-after", Boolean(s.pause_after));
     }
     if (fillEl) {
       fillEl.style.width = `${s.status === "completed" ? 100 : p}%`;
@@ -1498,6 +1568,19 @@ function renderTimelineAndSegments(status, liveDeltaSec, precomputedTimings = nu
     if (s.status !== "completed") {
       cumRemainingBeforeSeg += Math.max(0, Number(s.scaled_remaining_sec ?? s.scaled_duration_sec ?? 0));
     }
+
+    // Place scheduled pause marker pin at the right edge of any armed operation
+    if (s.pause_after && i < segs.length - 1) {
+      const pausePinPct = segStartsPct[i] + visualPcts[i];
+      const pauseEdgeCls = pausePinPct < 8 ? "pin-left-edge" : pausePinPct > 92 ? "pin-right-edge" : "";
+      const etaToPause = Math.max(0, cumRemainingBeforeSeg - effectiveDeltaSec);
+      milestoneHtml.push(`
+        <div class="milestone-pin is-sched-pause ${pauseEdgeCls}" style="left:${pausePinPct.toFixed(2)}%;"
+             title="Scheduled Auto-Pause after #${i + 1} ${escapeHtml(s.name)} (Line #${s.end_line})">
+          <div class="milestone-tag">⏸ -${formatDuration(etaToPause)}</div>
+          <div class="milestone-stem"></div>
+        </div>`);
+    }
   }
 
   els.timelineMilestones.innerHTML = milestoneHtml.join("");
@@ -1526,9 +1609,15 @@ function renderTimelineAndSegments(status, liveDeltaSec, precomputedTimings = nu
 
       const swapFlag =
         s.requires_tool_change && i > 0 ? `<span title="Manual Tool Swap Required">🔧 Tool Swap · </span>` : "";
+      const isPauseArmed = Boolean(s.pause_after);
+      const isPauseEligible = Boolean(s.pause_after_eligible);
+      const pauseBtnHtml =
+        isPauseEligible || isPauseArmed
+          ? `<button type="button" class="btn-seg-pause ${isPauseArmed ? "is-armed" : ""}" data-action="toggle-pause-after" data-seg-idx="${s.index}" aria-pressed="${isPauseArmed ? "true" : "false"}" title="${isPauseArmed ? "Cancel scheduled pause after this operation" : "Automatically pause (spindle off + Z retract) when this operation completes"}">${isPauseArmed ? "⏸ Pause Armed" : "⏸ Pause after"}</button>`
+          : "";
 
       return `
-        <div class="seg-card seg-${st}">
+        <div class="seg-card seg-${st} ${isPauseArmed ? "seg-pause-armed" : ""}">
           <span class="seg-status-badge seg-status-${st}">${badgeLabel}</span>
           <div class="seg-info-main">
             <div class="seg-name-row">
@@ -1545,7 +1634,10 @@ function renderTimelineAndSegments(status, liveDeltaSec, precomputedTimings = nu
             </div>
             <span style="font-family:var(--font-mono); font-size:11.5px; min-width:38px; text-align:right;">${Math.round(p)}%</span>
           </div>
-          <div class="seg-time-col">${timeStr}</div>
+          <div class="seg-time-col">
+            <span>${timeStr}</span>
+            ${pauseBtnHtml}
+          </div>
         </div>`;
     })
     .join("");
@@ -1635,6 +1727,25 @@ function renderJobLoaderAndUrls(status) {
   const binUrl = urls.eink_bin || `${origin}/api/monitor/eink.bin`;
 
   els.quickLanUrlText.textContent = webUrl;
+  const fwBanner = document.querySelector?.('[data-role="fw-mismatch-banner"]');
+  if (fwBanner) {
+    const clients = Array.isArray(status?.companion_clients) ? status.companion_clients : [];
+    const mismatched = clients.filter((c) => c && c.mismatch);
+    if (mismatched.length > 0) {
+      const desc = mismatched
+        .map((c) => {
+          const hostTag = c.ip ? ` (${c.ip})` : "";
+          const cur = c.fw_version === "legacy" ? "legacy" : `v${c.fw_version}`;
+          return `${c.device}${hostTag}: ${cur} → v${c.expected_version}`;
+        })
+        .join(" · ");
+      fwBanner.textContent = `⚠ Companion firmware update needed — ${desc}`;
+      fwBanner.hidden = false;
+    } else {
+      fwBanner.hidden = true;
+      fwBanner.textContent = "";
+    }
+  }
   els.urlWebApp.textContent = webUrl;
   els.urlSleepBmp.textContent = sleepBmpUrl;
   els.urlCrosspointHubCatalog.textContent = hubCatUrl;
@@ -4682,12 +4793,190 @@ function getRemoteAuthToken() {
   }
 }
 
+const CAM_ZOOM_MIN = 1.0;
+const CAM_ZOOM_MAX = 4.0;
+const CAM_ZOOM_DEFAULT = 2.0;
+const CAM_ZOOM_STEP = 0.5;
+
+function clampCamZoom(z) {
+  const num = Number(z);
+  if (!Number.isFinite(num) || num <= CAM_ZOOM_MIN + 0.02) return CAM_ZOOM_MIN;
+  return Math.min(CAM_ZOOM_MAX, Math.round(num * 100) / 100);
+}
+
+function clampCamPan(v) {
+  const num = Number(v);
+  if (!Number.isFinite(num)) return 0.0;
+  return Math.max(-1.0, Math.min(1.0, num));
+}
+
+function formatCamZoomLabel(z) {
+  const val = clampCamZoom(z);
+  const rounded = Math.round(val * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}×` : `${rounded.toFixed(1)}×`;
+}
+
+function persistCameraViewport() {
+  try {
+    localStorage.setItem("z1_monitor_cam_zoom", state.camZoom > 1.01 ? String(state.camZoom) : "0");
+    localStorage.setItem(
+      "z1_monitor_cam_pan",
+      JSON.stringify({ x: Math.round(state.camPanX * 1000) / 1000, y: Math.round(state.camPanY * 1000) / 1000 })
+    );
+  } catch (_) {}
+}
+
+function applyCameraTransform(smooth = false) {
+  const imgEl = queryRole("cam-stream-img");
+  const stageEl = queryRole("cam-stage");
+  const isZoomed = state.camZoom > 1.01;
+  if (stageEl) {
+    stageEl.classList?.toggle?.("cam-stage-zoomed", isZoomed);
+    if (state.camWidth > 0 && state.camHeight > 0 && stageEl.style) {
+      stageEl.style.aspectRatio = `${state.camWidth} / ${state.camHeight}`;
+    }
+  }
+  if (!imgEl || !imgEl.style) return;
+  imgEl.classList?.toggle?.("cam-stream-smooth", Boolean(smooth));
+  if (!isZoomed) {
+    imgEl.style.transform = "";
+    return;
+  }
+  const maxPct = (state.camZoom - 1.0) * 50.0;
+  const txPct = -state.camPanX * maxPct;
+  const tyPct = -state.camPanY * maxPct;
+  imgEl.style.transform = `translate3d(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%, 0) scale(${state.camZoom.toFixed(4)})`;
+}
+
+function setCameraViewport(zoom, panX, panY, { persist = true, smooth = false, render = true } = {}) {
+  const nextZoom = clampCamZoom(zoom);
+  state.camZoom = nextZoom;
+  state.camZoom2x = nextZoom > 1.01;
+  if (nextZoom <= 1.01) {
+    state.camPanX = 0.0;
+    state.camPanY = 0.0;
+  } else {
+    state.camPanX = clampCamPan(panX);
+    state.camPanY = clampCamPan(panY);
+  }
+  applyCameraTransform(smooth);
+  if (persist) {
+    persistCameraViewport();
+  }
+  if (render) {
+    renderCameraViewportControls();
+  }
+}
+
+function zoomCameraFromBaseline(
+  baseZoom,
+  basePanX,
+  basePanY,
+  nextZoomRaw,
+  focalFx,
+  focalFy,
+  { targetFx = focalFx, targetFy = focalFy, persist = false, smooth = false, render = true } = {}
+) {
+  const z1 = clampCamZoom(baseZoom);
+  const z2 = clampCamZoom(nextZoomRaw);
+  const max1 = (z1 - 1.0) * 0.5;
+  const tx1 = -clampCamPan(basePanX) * max1;
+  const ty1 = -clampCamPan(basePanY) * max1;
+  const u = (focalFx - tx1) / z1;
+  const v = (focalFy - ty1) / z1;
+  const tx2 = targetFx - u * z2;
+  const ty2 = targetFy - v * z2;
+  const max2 = (z2 - 1.0) * 0.5;
+  if (max2 <= 1e-4) {
+    setCameraViewport(CAM_ZOOM_MIN, 0.0, 0.0, { persist, smooth, render });
+    return;
+  }
+  setCameraViewport(z2, -tx2 / max2, -ty2 / max2, { persist, smooth, render });
+}
+
+function panCameraByPixels(dxPx, dyPx, stageW, stageH, { persist = false } = {}) {
+  if (state.camZoom <= 1.01 || stageW <= 0 || stageH <= 0) return;
+  const maxShift = (state.camZoom - 1.0) * 0.5;
+  const tx = -state.camPanX * maxShift + dxPx / stageW;
+  const ty = -state.camPanY * maxShift + dyPx / stageH;
+  setCameraViewport(state.camZoom, -tx / maxShift, -ty / maxShift, {
+    persist,
+    smooth: false,
+    render: false,
+  });
+}
+
+function panCameraByStep(dirX, dirY) {
+  if (state.camZoom <= 1.01) return;
+  const step = Math.max(0.12, Math.min(0.45, 0.25 / Math.max(0.25, (state.camZoom - 1.0) * 0.5)));
+  setCameraViewport(state.camZoom, state.camPanX + dirX * step, state.camPanY + dirY * step, {
+    persist: true,
+    smooth: true,
+    render: true,
+  });
+}
+
+function getStageFocalPoint(stageEl, clientX, clientY) {
+  if (!stageEl || typeof stageEl.getBoundingClientRect !== "function") {
+    return { fx: 0, fy: 0, width: 1, height: 1 };
+  }
+  const rect = stageEl.getBoundingClientRect();
+  const w = Math.max(1, rect.width);
+  const h = Math.max(1, rect.height);
+  return {
+    fx: (clientX - rect.left) / w - 0.5,
+    fy: (clientY - rect.top) / h - 0.5,
+    width: w,
+    height: h,
+  };
+}
+
+function renderCameraViewportControls() {
+  const btnZoom = queryRole("cam-btn-zoom");
+  const panToolbar = queryRole("cam-pan-toolbar");
+  const zoomReadout = queryRole("cam-zoom-readout");
+  const btnZoomIn = queryRole("cam-zoom-in");
+  const btnZoomOut = queryRole("cam-zoom-out");
+  const btnCenter = queryRole("cam-pan-center");
+  const btnLeft = queryRole("cam-pan-left");
+  const btnRight = queryRole("cam-pan-right");
+  const btnUp = queryRole("cam-pan-up");
+  const btnDown = queryRole("cam-pan-down");
+
+  const isZoomed = state.camZoom > 1.01;
+  const label = formatCamZoomLabel(state.camZoom);
+
+  if (btnZoom) {
+    btnZoom.textContent = `🔍 Zoom: ${label}`;
+    btnZoom.classList?.toggle?.("btn-toggle-active", isZoomed);
+    btnZoom.setAttribute?.("aria-pressed", isZoomed ? "true" : "false");
+  }
+  if (panToolbar) {
+    panToolbar.hidden = !state.camEnabled || !isZoomed;
+  }
+  if (zoomReadout) {
+    zoomReadout.textContent = `${state.camZoom.toFixed(1)}×`;
+  }
+  if (btnZoomIn) {
+    btnZoomIn.disabled = state.camZoom >= CAM_ZOOM_MAX - 0.01;
+  }
+  if (btnZoomOut) {
+    btnZoomOut.disabled = !isZoomed;
+  }
+  if (btnCenter) {
+    btnCenter.disabled = !isZoomed || (Math.abs(state.camPanX) < 0.01 && Math.abs(state.camPanY) < 0.01);
+  }
+  if (btnLeft) btnLeft.disabled = !isZoomed || state.camPanX <= -0.995;
+  if (btnRight) btnRight.disabled = !isZoomed || state.camPanX >= 0.995;
+  if (btnUp) btnUp.disabled = !isZoomed || state.camPanY <= -0.995;
+  if (btnDown) btnDown.disabled = !isZoomed || state.camPanY >= 0.995;
+}
+
 function buildCameraStreamUrl() {
   const enhance = state.camEnhance ? 1 : 0;
-  let url = `/api/monitor/camera/stream?w=0&h=0&q=75&fps=12&enhance=${enhance}`;
-  if (state.camZoom2x) {
-    url += "&crop=160,120,320,240";
-  }
+  // q=0 enables zero-copy raw JPEG passthrough when anti-glare is OFF; q=82 preserves sharp detail when ON
+  const quality = enhance ? 82 : 0;
+  let url = `/api/monitor/camera/stream?w=0&h=0&q=${quality}&fps=12&enhance=${enhance}`;
   const token = getRemoteAuthToken();
   if (token) {
     url += `&token=${encodeURIComponent(token)}`;
@@ -4709,7 +4998,6 @@ function renderCameraUi() {
   const controlsEl = queryRole("cam-controls");
   const btnToggle = queryRole("cam-btn-toggle");
   const btnEnhance = queryRole("cam-btn-enhance");
-  const btnZoom = queryRole("cam-btn-zoom");
   const pillEl = queryRole("cam-status-pill");
   const overlayEl = queryRole("cam-overlay");
   const overlayTextEl = queryRole("cam-overlay-text");
@@ -4730,11 +5018,9 @@ function renderCameraUi() {
     btnEnhance.setAttribute?.("aria-pressed", state.camEnhance ? "true" : "false");
   }
 
-  if (btnZoom) {
-    btnZoom.textContent = state.camZoom2x ? "🔍 Zoom: 2×" : "🔍 Zoom: 1×";
-    btnZoom.classList?.toggle?.("btn-toggle-active", state.camZoom2x);
-    btnZoom.setAttribute?.("aria-pressed", state.camZoom2x ? "true" : "false");
-  }
+  renderCameraViewportControls();
+  applyCameraTransform(false);
+  renderLightButtons(state.lastStatus);
 
   if (pillEl) {
     pillEl.className = "cam-status-pill";
@@ -4814,7 +5100,7 @@ function stopCameraStream(resetToOff = true) {
   renderCameraUi();
 }
 
-function startCameraStream() {
+function startCameraStream({ keepVisible = false } = {}) {
   if (state.camRetryTimerId !== null) {
     clearTimeout(state.camRetryTimerId);
     state.camRetryTimerId = null;
@@ -4826,7 +5112,9 @@ function startCameraStream() {
   const imgEl = queryRole("cam-stream-img");
   if (!imgEl) return;
 
-  state.camStreamState = "connecting";
+  if (!keepVisible || state.camStreamState !== "live") {
+    state.camStreamState = "connecting";
+  }
   state.camLastError = "";
   renderCameraUi();
 
@@ -4852,10 +5140,256 @@ function setCameraEnabled(enabled) {
   }
 }
 
+function bindCameraStageInteractions(stageEl) {
+  if (!stageEl || typeof stageEl.addEventListener !== "function") return;
+
+  // --- Desktop mouse drag-to-pan, double-click zoom, & wheel zoom ---
+  let mouseDragging = false;
+  let mouseLastX = 0;
+  let mouseLastY = 0;
+
+  stageEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || state.camZoom <= 1.01) return;
+    e.preventDefault();
+    mouseDragging = true;
+    mouseLastX = e.clientX;
+    mouseLastY = e.clientY;
+    stageEl.classList?.add?.("cam-stage-dragging");
+  });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("mousemove", (e) => {
+      if (!mouseDragging) return;
+      const rect = stageEl.getBoundingClientRect?.();
+      if (!rect) return;
+      const dx = e.clientX - mouseLastX;
+      const dy = e.clientY - mouseLastY;
+      mouseLastX = e.clientX;
+      mouseLastY = e.clientY;
+      panCameraByPixels(dx, dy, rect.width, rect.height, { persist: false });
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!mouseDragging) return;
+      mouseDragging = false;
+      stageEl.classList?.remove?.("cam-stage-dragging");
+      persistCameraViewport();
+      renderCameraViewportControls();
+    });
+  }
+
+  stageEl.addEventListener("dblclick", (e) => {
+    if (!state.camEnabled || state.camStreamState !== "live") return;
+    e.preventDefault();
+    if (state.camZoom > 1.01) {
+      setCameraViewport(CAM_ZOOM_MIN, 0.0, 0.0, { persist: true, smooth: true, render: true });
+    } else {
+      const { fx, fy } = getStageFocalPoint(stageEl, e.clientX, e.clientY);
+      zoomCameraFromBaseline(1.0, 0.0, 0.0, CAM_ZOOM_DEFAULT, fx, fy, {
+        targetFx: fx,
+        targetFy: fy,
+        persist: true,
+        smooth: true,
+        render: true,
+      });
+    }
+  });
+
+  stageEl.addEventListener(
+    "wheel",
+    (e) => {
+      if (!state.camEnabled || state.camStreamState !== "live") return;
+      // Only intercept wheel when already zoomed or Ctrl-wheeling so normal page scroll is never trapped at 1x
+      if (state.camZoom <= 1.01 && !e.ctrlKey) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1.0 / 1.18;
+      const nextZoom = clampCamZoom(state.camZoom * factor);
+      const { fx, fy } = getStageFocalPoint(stageEl, e.clientX, e.clientY);
+      zoomCameraFromBaseline(state.camZoom, state.camPanX, state.camPanY, nextZoom, fx, fy, {
+        targetFx: fx,
+        targetFy: fy,
+        persist: true,
+        smooth: false,
+        render: true,
+      });
+    },
+    { passive: false }
+  );
+
+  // --- Standard Mobile Touch: 2-finger pinch-to-zoom, 1-finger drag-to-pan, double-tap ---
+  let touchMode = "none"; // "none" | "pan" | "pinch"
+  let touchLastX = 0;
+  let touchLastY = 0;
+  let pinchStartDist = 1;
+  let pinchStartZoom = 1;
+  let pinchStartPanX = 0;
+  let pinchStartPanY = 0;
+  let pinchStartFx = 0;
+  let pinchStartFy = 0;
+  let lastTapTime = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
+
+  function touchDistance(t0, t1) {
+    return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+  }
+
+  function touchMidpoint(t0, t1) {
+    return { x: (t0.clientX + t1.clientX) * 0.5, y: (t0.clientY + t1.clientY) * 0.5 };
+  }
+
+  stageEl.addEventListener(
+    "touchstart",
+    (e) => {
+      if (!state.camEnabled || state.camStreamState !== "live") return;
+      const touches = e.touches;
+      if (!touches || touches.length === 0) return;
+
+      if (touches.length === 2) {
+        e.preventDefault();
+        const mid = touchMidpoint(touches[0], touches[1]);
+        const focal = getStageFocalPoint(stageEl, mid.x, mid.y);
+        pinchStartDist = Math.max(10, touchDistance(touches[0], touches[1]));
+        pinchStartZoom = state.camZoom;
+        pinchStartPanX = state.camPanX;
+        pinchStartPanY = state.camPanY;
+        pinchStartFx = focal.fx;
+        pinchStartFy = focal.fy;
+        touchMode = "pinch";
+        lastTapTime = 0;
+        return;
+      }
+
+      if (touches.length === 1) {
+        const t = touches[0];
+        const now = Date.now();
+        const dt = now - lastTapTime;
+        const dist = Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY);
+        if (dt > 0 && dt < 300 && dist < 30) {
+          e.preventDefault();
+          lastTapTime = 0;
+          touchMode = "none";
+          if (state.camZoom > 1.01) {
+            setCameraViewport(CAM_ZOOM_MIN, 0.0, 0.0, { persist: true, smooth: true, render: true });
+          } else {
+            const { fx, fy } = getStageFocalPoint(stageEl, t.clientX, t.clientY);
+            zoomCameraFromBaseline(1.0, 0.0, 0.0, CAM_ZOOM_DEFAULT, fx, fy, {
+              targetFx: fx,
+              targetFy: fy,
+              persist: true,
+              smooth: true,
+              render: true,
+            });
+          }
+          return;
+        }
+        lastTapTime = now;
+        lastTapX = t.clientX;
+        lastTapY = t.clientY;
+
+        if (state.camZoom > 1.01) {
+          e.preventDefault();
+          touchMode = "pan";
+          touchLastX = t.clientX;
+          touchLastY = t.clientY;
+        } else {
+          touchMode = "none";
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  stageEl.addEventListener(
+    "touchmove",
+    (e) => {
+      const touches = e.touches;
+      if (!touches || touches.length === 0) return;
+
+      if (touchMode === "pinch" && touches.length === 2) {
+        e.preventDefault();
+        const curDist = touchDistance(touches[0], touches[1]);
+        const mid = touchMidpoint(touches[0], touches[1]);
+        const focal = getStageFocalPoint(stageEl, mid.x, mid.y);
+        const nextZoom = clampCamZoom(pinchStartZoom * (curDist / pinchStartDist));
+        zoomCameraFromBaseline(
+          pinchStartZoom,
+          pinchStartPanX,
+          pinchStartPanY,
+          nextZoom,
+          pinchStartFx,
+          pinchStartFy,
+          {
+            targetFx: focal.fx,
+            targetFy: focal.fy,
+            persist: false,
+            smooth: false,
+            render: true,
+          }
+        );
+        return;
+      }
+
+      if (touchMode === "pan" && touches.length === 1 && state.camZoom > 1.01) {
+        e.preventDefault();
+        const t = touches[0];
+        const rect = stageEl.getBoundingClientRect?.();
+        if (!rect) return;
+        const dx = t.clientX - touchLastX;
+        const dy = t.clientY - touchLastY;
+        touchLastX = t.clientX;
+        touchLastY = t.clientY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+          lastTapTime = 0;
+        }
+        panCameraByPixels(dx, dy, rect.width, rect.height, { persist: false });
+      }
+    },
+    { passive: false }
+  );
+
+  const handleTouchEnd = (e) => {
+    const remaining = e.touches ? e.touches.length : 0;
+    if (remaining === 1 && state.camZoom > 1.01) {
+      // Smoothly transition from 2-finger pinch to 1-finger pan without jumping
+      touchMode = "pan";
+      touchLastX = e.touches[0].clientX;
+      touchLastY = e.touches[0].clientY;
+      return;
+    }
+    if (remaining === 0 && touchMode !== "none") {
+      touchMode = "none";
+      persistCameraViewport();
+      renderCameraViewportControls();
+    }
+  };
+
+  stageEl.addEventListener("touchend", handleTouchEnd, { passive: true });
+  stageEl.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+}
+
 function initCameraPanel() {
   try {
     state.camEnhance = localStorage.getItem("z1_monitor_cam_enhance") === "1";
-    state.camZoom2x = localStorage.getItem("z1_monitor_cam_zoom") === "1";
+    const savedZoom = localStorage.getItem("z1_monitor_cam_zoom");
+    if (savedZoom === "1") {
+      // Backward compatibility with legacy boolean 2x flag
+      state.camZoom = CAM_ZOOM_DEFAULT;
+    } else if (savedZoom && savedZoom !== "0") {
+      state.camZoom = clampCamZoom(parseFloat(savedZoom));
+    } else {
+      state.camZoom = CAM_ZOOM_MIN;
+    }
+    state.camZoom2x = state.camZoom > 1.01;
+    const savedPan = localStorage.getItem("z1_monitor_cam_pan");
+    if (savedPan && state.camZoom > 1.01) {
+      const parsed = JSON.parse(savedPan);
+      state.camPanX = clampCamPan(parsed?.x);
+      state.camPanY = clampCamPan(parsed?.y);
+    } else {
+      state.camPanX = 0.0;
+      state.camPanY = 0.0;
+    }
   } catch (_) {}
 
   // Always start collapsed / OFF on page load so :82/ws_video stays idle until enabled
@@ -4865,13 +5399,27 @@ function initCameraPanel() {
   const btnToggle = queryRole("cam-btn-toggle");
   const btnEnhance = queryRole("cam-btn-enhance");
   const btnZoom = queryRole("cam-btn-zoom");
+  const stageEl = queryRole("cam-stage");
   const imgEl = queryRole("cam-stream-img");
+
+  const btnPanLeft = queryRole("cam-pan-left");
+  const btnPanRight = queryRole("cam-pan-right");
+  const btnPanUp = queryRole("cam-pan-up");
+  const btnPanDown = queryRole("cam-pan-down");
+  const btnPanCenter = queryRole("cam-pan-center");
+  const btnZoomIn = queryRole("cam-zoom-in");
+  const btnZoomOut = queryRole("cam-zoom-out");
+  const btnZoomReset = queryRole("cam-zoom-reset");
 
   if (btnToggle) {
     btnToggle.addEventListener("click", () => {
       setCameraEnabled(!state.camEnabled);
     });
   }
+
+  queryRole("cam-btn-light")?.addEventListener("click", () => {
+    toggleMachineLightAction();
+  });
 
   if (btnEnhance) {
     btnEnhance.addEventListener("click", () => {
@@ -4881,25 +5429,74 @@ function initCameraPanel() {
       } catch (_) {}
       renderCameraUi();
       if (state.camEnabled && isUiVisible()) {
-        startCameraStream();
+        startCameraStream({ keepVisible: true });
       }
     });
   }
 
   if (btnZoom) {
     btnZoom.addEventListener("click", () => {
-      state.camZoom2x = !state.camZoom2x;
-      try {
-        localStorage.setItem("z1_monitor_cam_zoom", state.camZoom2x ? "1" : "0");
-      } catch (_) {}
-      state.camWidth = 0;
-      state.camHeight = 0;
-      renderCameraUi();
-      if (state.camEnabled && isUiVisible()) {
-        startCameraStream();
+      if (state.camZoom > 1.01) {
+        setCameraViewport(CAM_ZOOM_MIN, 0.0, 0.0, { persist: true, smooth: true, render: true });
+      } else {
+        setCameraViewport(CAM_ZOOM_DEFAULT, 0.0, 0.0, { persist: true, smooth: true, render: true });
       }
     });
   }
+
+  // Bind desktop pan buttons with single-click + smooth press-and-hold repeat
+  const bindHoldPan = (el, dx, dy) => {
+    if (!el || typeof el.addEventListener !== "function") return;
+    let holdTimer = null;
+    const stopHold = () => {
+      if (holdTimer !== null) {
+        clearInterval(holdTimer);
+        holdTimer = null;
+      }
+    };
+    el.addEventListener("click", () => panCameraByStep(dx, dy));
+    el.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      stopHold();
+      holdTimer = setInterval(() => panCameraByStep(dx, dy), 160);
+    });
+    el.addEventListener("mouseup", stopHold);
+    el.addEventListener("mouseleave", stopHold);
+    el.addEventListener("blur", stopHold);
+  };
+
+  bindHoldPan(btnPanLeft, -1, 0);
+  bindHoldPan(btnPanRight, 1, 0);
+  bindHoldPan(btnPanUp, 0, -1);
+  bindHoldPan(btnPanDown, 0, 1);
+
+  if (btnPanCenter) {
+    btnPanCenter.addEventListener("click", () => {
+      setCameraViewport(state.camZoom, 0.0, 0.0, { persist: true, smooth: true, render: true });
+    });
+  }
+
+  if (btnZoomIn) {
+    btnZoomIn.addEventListener("click", () => {
+      const next = clampCamZoom(Math.round((state.camZoom + CAM_ZOOM_STEP) * 2) / 2);
+      setCameraViewport(next, state.camPanX, state.camPanY, { persist: true, smooth: true, render: true });
+    });
+  }
+
+  if (btnZoomOut) {
+    btnZoomOut.addEventListener("click", () => {
+      const next = clampCamZoom(Math.round((state.camZoom - CAM_ZOOM_STEP) * 2) / 2);
+      setCameraViewport(next, state.camPanX, state.camPanY, { persist: true, smooth: true, render: true });
+    });
+  }
+
+  if (btnZoomReset) {
+    btnZoomReset.addEventListener("click", () => {
+      setCameraViewport(CAM_ZOOM_MIN, 0.0, 0.0, { persist: true, smooth: true, render: true });
+    });
+  }
+
+  bindCameraStageInteractions(stageEl);
 
   if (imgEl) {
     imgEl.addEventListener("load", () => {
@@ -4949,6 +5546,12 @@ function initCameraPanel() {
 // ----------------------------------------------------------------------------
 // Live CNC Machine Control & Jog / Movement Control Panel
 // ----------------------------------------------------------------------------
+function ctrlIsPausedState(stateStr, waitingNow = false) {
+  if (waitingNow) return true;
+  const stLow = String(stateStr || "").trim().toLowerCase();
+  return stLow === "hold" || stLow === "pause" || stLow === "tool" || stLow === "door" || stLow === "wait";
+}
+
 function ctrlCanJog(status) {
   const conn = status?.connection || {};
   const mach = status?.machine || {};
@@ -4957,8 +5560,9 @@ function ctrlCanJog(status) {
   if (typeof status?.jog_ok === "boolean") {
     return status.jog_ok;
   }
-  const stLow = String(mach.state || "").toLowerCase();
-  return stLow === "idle" || stLow === "check" || stLow === "jog";
+  const stLow = String(mach.state || "").trim().toLowerCase();
+  if (Number(mach.rpm || 0) >= 10) return false;
+  return stLow === "idle" || stLow === "check" || stLow === "jog" || stLow === "hold" || stLow === "pause";
 }
 
 function showControlToast(message, tone = "info", durationMs = 2600) {
@@ -4983,15 +5587,25 @@ function showControlToast(message, tone = "info", durationMs = 2600) {
 function scheduleControlFastPoll(delayMs = 280) {
   if (state.ctrlFastPollTimerId !== null) {
     clearTimeout(state.ctrlFastPollTimerId);
-  }
-  state.ctrlFastPollTimerId = setTimeout(() => {
     state.ctrlFastPollTimerId = null;
-    if (isUiVisible()) {
-      pollLoopStep().finally(() => {
-        scheduleNextPoll();
-      });
-    }
-  }, delayMs);
+  }
+  if (Array.isArray(state.ctrlFollowUpTimerIds)) {
+    for (const tid of state.ctrlFollowUpTimerIds) clearTimeout(tid);
+  }
+  state.ctrlFollowUpTimerIds = [];
+  const delays = [delayMs, 1800, 3800];
+  delays.forEach((ms, idx) => {
+    const tid = setTimeout(() => {
+      if (idx === 0) state.ctrlFastPollTimerId = null;
+      if (isUiVisible()) {
+        pollLoopStep().finally(() => {
+          scheduleNextPoll();
+        });
+      }
+    }, ms);
+    if (idx === 0) state.ctrlFastPollTimerId = tid;
+    state.ctrlFollowUpTimerIds.push(tid);
+  });
 }
 
 async function postMachineAction(payload, options = {}) {
@@ -5036,6 +5650,46 @@ async function postMachineAction(payload, options = {}) {
     if (options.refresh !== false) {
       scheduleControlFastPoll(options.refreshDelayMs ?? 280);
     }
+    return { ok: true, data };
+  } catch (err) {
+    const msg = `Request failed: ${err?.message || err}`;
+    if (!options.silentError) {
+      showControlToast(msg, "error", 3500);
+    }
+    return { ok: false, detail: msg, status: 0 };
+  }
+}
+
+async function postScheduledPause(payload, options = {}) {
+  const headers = buildAuthHeaders({
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+  });
+  try {
+    const res = await fetch(resolveApiUrl("/api/monitor/scheduled-pause"), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const detail = String(data?.detail || data?.message || `HTTP ${res.status}`);
+      if (!options.silentError) {
+        showControlToast(detail, "error", 3500);
+      }
+      return { ok: false, detail, status: res.status };
+    }
+    if (data && data.machine && data.job) {
+      ingestStatus(data);
+    } else {
+      scheduleControlFastPoll(200);
+    }
+    const armedNow = Boolean(data?.enabled);
+    const opName = data?.segment_name ? ` after ${data.segment_name}` : "";
+    const msg =
+      options.successMessage ||
+      (armedNow ? `Scheduled pause armed${opName}` : `Scheduled pause cleared${opName}`);
+    showControlToast(msg, "ok", 2200);
     return { ok: true, data };
   } catch (err) {
     const msg = `Request failed: ${err?.message || err}`;
@@ -5174,10 +5828,12 @@ function openGotoForAxis(axis) {
   const cleanAxis = axis === "Y" || axis === "Z" ? axis : "X";
   state.ctrlMode = "jog";
   state.ctrlCollapsed = false;
+  state.ctrlQuickMoveOpen = false;
   state.ctrlGotoOpen = true;
   state.ctrlGotoAxis = cleanAxis;
   renderControlPanel(state.lastStatus);
   syncGotoDrawerUi();
+  syncQuickMoveDrawerUi();
   const input = queryRole("ctrl-goto-input");
   if (input) {
     if (state.ctrlGotoMode === "abs") {
@@ -5235,6 +5891,43 @@ async function submitGotoMove() {
       syncGotoDrawerUi();
     }
   }
+}
+
+const QUICK_MOVE_LABELS = {
+  clearance: "Clearance",
+  work_origin: "Work Origin",
+  anchor1: "Anchor 1",
+  anchor2: "Anchor 2",
+};
+
+function syncQuickMoveDrawerUi() {
+  const drawer = queryRole("ctrl-quick-move-drawer");
+  const openBtn = queryRole("ctrl-btn-open-quick-move");
+  if (drawer) drawer.hidden = !state.ctrlQuickMoveOpen;
+  if (openBtn) {
+    openBtn.classList?.toggle?.("active", state.ctrlQuickMoveOpen);
+    openBtn.setAttribute?.("aria-expanded", state.ctrlQuickMoveOpen ? "true" : "false");
+  }
+}
+
+async function submitQuickMove(target) {
+  const cleanTarget = String(target || "").trim().toLowerCase();
+  const label = QUICK_MOVE_LABELS[cleanTarget];
+  if (!label) return;
+  state.ctrlQuickMoveOpen = false;
+  syncQuickMoveDrawerUi();
+  if (!ctrlCanJog(state.lastStatus)) {
+    const st = state.lastStatus?.machine?.state || "Offline";
+    showControlToast(`Quick Move locked while machine is ${st}.`, "error");
+    return;
+  }
+  await postMachineAction(
+    { action: "quick_move", target: cleanTarget },
+    {
+      successMessage: `Quick Move → ${label}`,
+      refreshDelayMs: 320,
+    }
+  );
 }
 
 function sendStepJog(dx, dy, dz) {
@@ -5455,6 +6148,55 @@ function stopZLever(refreshAfter = true) {
   }
 }
 
+function renderLightButtons(status) {
+  const conn = status?.connection || {};
+  const mach = status?.machine || {};
+  const isConnected = Boolean(conn.connected || conn.mode === "demo");
+  const lightOn = typeof mach.light_on === "boolean" ? mach.light_on : null;
+  const label = lightOn === true ? "💡 Light: ON" : lightOn === false ? "💡 Light: OFF" : "💡 Light";
+  const pressed = lightOn === true ? "true" : lightOn === false ? "false" : "mixed";
+
+  for (const role of ["ctrl-btn-light", "cam-btn-light"]) {
+    const btn = queryRole(role);
+    if (!btn) continue;
+    btn.disabled = !isConnected || state.ctrlLightBusy;
+    btn.textContent = label;
+    btn.classList?.toggle?.("btn-toggle-active", isConnected && lightOn === true);
+    btn.setAttribute?.("aria-pressed", pressed);
+  }
+}
+
+async function toggleMachineLightAction() {
+  if (state.ctrlLightBusy) return;
+  const conn = state.lastStatus?.connection || {};
+  const isConnected = Boolean(conn.connected || conn.mode === "demo");
+  if (!isConnected) return;
+
+  const curLight = state.lastStatus?.machine?.light_on;
+  const action = curLight === true ? "light_off" : curLight === false ? "light_on" : "light_toggle";
+  state.ctrlLightBusy = true;
+  renderLightButtons(state.lastStatus);
+  try {
+    const res = await postMachineAction(
+      { action },
+      {
+        successMessage:
+          action === "light_off"
+            ? "Enclosure light turned OFF"
+            : action === "light_on"
+              ? "Enclosure light turned ON"
+              : "Toggled enclosure light",
+      }
+    );
+    if (res?.ok && typeof res.data?.light_on === "boolean" && state.lastStatus?.machine) {
+      state.lastStatus.machine.light_on = res.data.light_on;
+    }
+  } finally {
+    state.ctrlLightBusy = false;
+    renderLightButtons(state.lastStatus);
+  }
+}
+
 function renderControlPanel(status) {
   const body = queryRole("ctrl-body");
   const btnCollapse = queryRole("ctrl-btn-collapse");
@@ -5491,11 +6233,18 @@ function renderControlPanel(status) {
   const canJog = ctrlCanJog(status);
   const isAlarm = isConnected && stLow === "alarm";
   const isWaitingTool = isConnected && (stLow === "tool" || Boolean(ntc.waiting_now));
-  const isPaused = isConnected && (stLow === "hold" || stLow === "tool" || stLow === "door");
+  const isPaused = isConnected && ctrlIsPausedState(machState, isWaitingTool);
+
+  renderLightButtons(status);
 
   const btnHeroConfirm = queryRole("hero-btn-confirm-tool");
   if (btnHeroConfirm) {
     btnHeroConfirm.hidden = !(isConnected && !isDemo && isWaitingTool);
+  }
+  const sp = status?.scheduled_pause || {};
+  const btnHeroResumePaused = queryRole("hero-btn-resume-paused");
+  if (btnHeroResumePaused) {
+    btnHeroResumePaused.hidden = !(isConnected && !isWaitingTool && Boolean(sp.triggered_now));
   }
   const btnCtrlConfirm = queryRole("ctrl-btn-confirm-tool");
   if (btnCtrlConfirm) {
@@ -5515,8 +6264,13 @@ function renderControlPanel(status) {
       pill.textContent = "Alarm · Unlock Needed";
     } else if (isJogMode) {
       if (canJog) {
-        pill.classList.add("ctrl-status-ready");
-        pill.textContent = stLow === "run" || stLow === "jog" ? "Moving…" : "Jog Ready";
+        pill.classList.add(isPaused ? "ctrl-status-warn" : "ctrl-status-ready");
+        pill.textContent =
+          stLow === "run" || stLow === "jog"
+            ? "Moving…"
+            : isPaused
+            ? "Jog Ready (Paused)"
+            : "Jog Ready";
       } else {
         pill.classList.add("ctrl-status-locked");
         pill.textContent = `Jog Locked (${machState})`;
@@ -5562,6 +6316,25 @@ function renderControlPanel(status) {
   if (lblHold) lblHold.textContent = isPaused ? "▶ RESUME" : "⏸ HOLD";
   if (subHold) subHold.textContent = isPaused ? "Continue Cut" : "Pause Feed";
 
+  const btnPauseAfter = queryRole("ctrl-btn-pause-after-op");
+  const lblPauseAfter = queryRole("ctrl-pause-after-label");
+  const subPauseAfter = queryRole("ctrl-pause-after-sub");
+  const spCurArmed = Boolean(sp.current_op_armed);
+  const spCurElig = Boolean(sp.current_op_eligible);
+  if (btnPauseAfter) {
+    btnPauseAfter.disabled = !spCurElig && !spCurArmed;
+    btnPauseAfter.classList?.toggle?.("is-armed", spCurArmed);
+    btnPauseAfter.setAttribute?.("aria-pressed", spCurArmed ? "true" : "false");
+  }
+  if (lblPauseAfter) lblPauseAfter.textContent = spCurArmed ? "⏸ PAUSE ARMED" : "⏸ PAUSE AFTER OP";
+  if (subPauseAfter) {
+    subPauseAfter.textContent = spCurArmed
+      ? "Tap to Cancel Auto-Hold"
+      : spCurElig
+        ? "Auto-Hold at Op End"
+        : "Unavailable for Op";
+  }
+
   const btnAbort = queryRole("ctrl-btn-abort");
   if (btnAbort) btnAbort.disabled = !isConnected;
 
@@ -5606,9 +6379,35 @@ function renderControlPanel(status) {
     "ctrl-step-zp",
     "ctrl-step-zm",
     "ctrl-goto-go",
+    "ctrl-btn-open-quick-move",
   ]) {
     const b = queryRole(r);
     if (b) b.disabled = !canJog;
+  }
+  const qmSub = queryRole("ctrl-quick-move-sub");
+  if (qmSub) {
+    if (canJog) {
+      qmSub.hidden = true;
+      qmSub.textContent = "";
+    } else {
+      const rpm = Number(mach.rpm || 0);
+      const reason = !isConnected
+        ? "Offline"
+        : isAlarm
+        ? "Unlock first"
+        : rpm >= 10
+        ? "Spindle on"
+        : "Idle / Hold only";
+      qmSub.textContent = reason;
+      qmSub.hidden = false;
+    }
+  }
+  const qmDrawer = queryRole("ctrl-quick-move-drawer");
+  qmDrawer?.querySelectorAll?.("[data-quick-move]")?.forEach((btn) => {
+    btn.disabled = !canJog;
+  });
+  if (!canJog && state.ctrlQuickMoveOpen) {
+    state.ctrlQuickMoveOpen = false;
   }
   const xyPad = queryRole("ctrl-xy-pad");
   const zLever = queryRole("ctrl-z-lever");
@@ -5618,6 +6417,7 @@ function renderControlPanel(status) {
   syncAbortButtonUi();
   syncJogStepLabels();
   syncGotoDrawerUi();
+  syncQuickMoveDrawerUi();
 }
 
 function initControlPanel() {
@@ -5639,6 +6439,7 @@ function initControlPanel() {
       stopZLever(false);
       state.ctrlGotoOpen = false;
     } else {
+      state.ctrlQuickMoveOpen = false;
       clearAbortArmState();
     }
     renderControlPanel(state.lastStatus);
@@ -5663,6 +6464,7 @@ function initControlPanel() {
   tabJog?.addEventListener("click", () => setCtrlMode("jog"));
   btnToJog?.addEventListener("click", () => setCtrlMode("jog"));
   btnToJob?.addEventListener("click", () => setCtrlMode("job"));
+  queryRole("ctrl-btn-light")?.addEventListener("click", () => toggleMachineLightAction());
 
   // DRO clicks -> open Goto / Move-By for that axis
   queryRole("ctrl-dro-x")?.addEventListener("click", () => openGotoForAxis("X"));
@@ -5673,13 +6475,32 @@ function initControlPanel() {
   queryRole("hero-btn-confirm-tool")?.addEventListener("click", () => {
     confirmToolChangeAction();
   });
+  queryRole("hero-btn-resume-paused")?.addEventListener("click", () => {
+    postMachineAction({ action: "resume" }, { successMessage: "Resume sent to CNC" });
+  });
   queryRole("ctrl-btn-confirm-tool")?.addEventListener("click", () => {
     confirmToolChangeAction();
   });
 
+  queryRole("ctrl-btn-pause-after-op")?.addEventListener("click", () => {
+    postScheduledPause({ action: "toggle_current" });
+  });
+
+  if (els.segmentsList) {
+    els.segmentsList.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.('[data-action="toggle-pause-after"]');
+      if (!btn) return;
+      const segIdx = Number.parseInt(btn.getAttribute("data-seg-idx") || "", 10);
+      if (Number.isInteger(segIdx) && segIdx >= 0) {
+        postScheduledPause({ segment_index: segIdx });
+      }
+    });
+  }
+
   queryRole("ctrl-btn-hold-resume")?.addEventListener("click", () => {
-    const stLow = String(state.lastStatus?.machine?.state || "").toLowerCase();
-    const isPaused = stLow === "hold" || stLow === "tool" || stLow === "door";
+    const machState = state.lastStatus?.machine?.state || "";
+    const waitingTool = Boolean(state.lastStatus?.next_tool_change?.waiting_now);
+    const isPaused = ctrlIsPausedState(machState, waitingTool);
     const action = isPaused ? "resume" : "suspend";
     postMachineAction(
       { action },
@@ -5791,6 +6612,31 @@ function initControlPanel() {
   queryRole("ctrl-step-xp")?.addEventListener("click", () => sendStepJog(state.ctrlStepMm, 0, 0));
   queryRole("ctrl-step-zp")?.addEventListener("click", () => sendStepJog(0, 0, state.ctrlStepMm));
   queryRole("ctrl-step-zm")?.addEventListener("click", () => sendStepJog(0, 0, -state.ctrlStepMm));
+
+  // Quick Move preset drawer controls (2-tap safety: open -> tap preset -> auto-close)
+  queryRole("ctrl-btn-open-quick-move")?.addEventListener("click", () => {
+    if (!ctrlCanJog(state.lastStatus)) {
+      const st = state.lastStatus?.machine?.state || "Offline";
+      showControlToast(`Quick Move locked while machine is ${st}.`, "error");
+      return;
+    }
+    state.ctrlQuickMoveOpen = !state.ctrlQuickMoveOpen;
+    if (state.ctrlQuickMoveOpen) {
+      state.ctrlGotoOpen = false;
+      syncGotoDrawerUi();
+    }
+    syncQuickMoveDrawerUi();
+  });
+  queryRole("ctrl-quick-move-close")?.addEventListener("click", () => {
+    state.ctrlQuickMoveOpen = false;
+    syncQuickMoveDrawerUi();
+  });
+  const quickMoveDrawer = queryRole("ctrl-quick-move-drawer");
+  quickMoveDrawer?.querySelectorAll?.("[data-quick-move]")?.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      submitQuickMove(btn.getAttribute("data-quick-move"));
+    });
+  });
 
   // Goto / Move-By drawer controls
   queryRole("ctrl-btn-open-goto")?.addEventListener("click", () => {

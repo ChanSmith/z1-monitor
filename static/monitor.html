@@ -71,6 +71,9 @@
           <button type="button" class="btn btn-success" data-role="hero-btn-confirm-tool" hidden>
             ✓ Confirm Tool Change
           </button>
+          <button type="button" class="btn btn-success" data-role="hero-btn-resume-paused" hidden>
+            ▶ Resume Cutting
+          </button>
           <button type="button" class="btn btn-success" id="btnHeroResumeDemo" hidden>
             ✓ Simulate Tool Swapped (Resume)
           </button>
@@ -205,6 +208,9 @@
           <span class="ctrl-status-pill ctrl-status-idle" data-role="ctrl-status-pill">Ready</span>
         </div>
         <div class="ctrl-header-actions">
+          <button type="button" class="btn btn-sm" data-role="ctrl-btn-light" aria-pressed="false" disabled title="Toggle Makera Z1 enclosure work light (M821 / M822)">
+            💡 Light
+          </button>
           <div class="ctrl-mode-tabs" role="tablist" aria-label="Machine control mode">
             <button type="button" class="ctrl-mode-tab active" data-role="ctrl-tab-job" role="tab" aria-selected="true">
               Job Control
@@ -256,6 +262,11 @@
               <span class="ctrl-btn-sub" data-role="ctrl-hold-sub">Pause Feed</span>
             </button>
 
+            <button type="button" class="ctrl-btn ctrl-btn-pause-after" data-role="ctrl-btn-pause-after-op" aria-pressed="false" title="Automatically pause the CNC (spindle off + Z retract) when the current operation completes">
+              <span class="ctrl-btn-main" data-role="ctrl-pause-after-label">⏸ PAUSE AFTER OP</span>
+              <span class="ctrl-btn-sub" data-role="ctrl-pause-after-sub">Auto-Hold at Op End</span>
+            </button>
+
             <button type="button" class="ctrl-btn ctrl-btn-abort" data-role="ctrl-btn-abort">
               <span class="ctrl-abort-fill" data-role="ctrl-abort-fill"></span>
               <span class="ctrl-btn-main" data-role="ctrl-abort-label">⏹ ABORT</span>
@@ -267,10 +278,42 @@
               <span class="ctrl-btn-sub">Clear Alarm</span>
             </button>
 
+            <button type="button" class="ctrl-btn ctrl-btn-quick-move" data-role="ctrl-btn-open-quick-move" title="Move to preset positions (lifts Z to clearance first)">
+              <span class="ctrl-btn-main">📍 QUICK MOVE</span>
+              <span class="ctrl-btn-sub" data-role="ctrl-quick-move-sub" hidden></span>
+            </button>
+
             <button type="button" class="ctrl-btn ctrl-btn-jog-switch" data-role="ctrl-btn-to-jog">
               <span class="ctrl-btn-main">🕹 JOG / MOVE</span>
               <span class="ctrl-btn-sub">Manual Axes</span>
             </button>
+          </div>
+
+          <!-- Inline Quick Move Drawer (2-tap safety: Quick Move -> destination -> auto-close) -->
+          <div class="ctrl-quick-move-drawer" data-role="ctrl-quick-move-drawer" hidden>
+            <div class="ctrl-quick-move-head">
+              <span class="ctrl-quick-move-title">📍 Quick Move</span>
+              <span class="ctrl-quick-move-hint">Lifts Z to clearance first, then moves XY</span>
+              <button type="button" class="btn btn-sm" data-role="ctrl-quick-move-close" aria-label="Close Quick Move">✕</button>
+            </div>
+            <div class="ctrl-quick-move-grid" role="group" aria-label="Quick Move locations">
+              <button type="button" class="ctrl-quick-move-btn" data-quick-move="clearance">
+                <strong>Clearance</strong>
+                <span>Park</span>
+              </button>
+              <button type="button" class="ctrl-quick-move-btn" data-quick-move="work_origin">
+                <strong>Work Origin</strong>
+                <span>X0 Y0</span>
+              </button>
+              <button type="button" class="ctrl-quick-move-btn" data-quick-move="anchor1">
+                <strong>Anchor 1</strong>
+                <span>Fixture 1</span>
+              </button>
+              <button type="button" class="ctrl-quick-move-btn" data-quick-move="anchor2">
+                <strong>Anchor 2</strong>
+                <span>Fixture 2</span>
+              </button>
+            </div>
           </div>
 
           <div class="ctrl-overrides-grid">
@@ -427,10 +470,13 @@
         </div>
         <div class="cam-actions">
           <div class="cam-inline-controls" data-role="cam-controls" hidden>
-            <button type="button" class="btn btn-sm" data-role="cam-btn-enhance" aria-pressed="false" title="Toggle anti-glare contrast enhancement for reflective metal workpieces">
+            <button type="button" class="btn btn-sm" data-role="cam-btn-light" aria-pressed="false" disabled title="Toggle Makera Z1 enclosure work light (M821 / M822)">
+              💡 Light
+            </button>
+            <button type="button" class="btn btn-sm" data-role="cam-btn-enhance" aria-pressed="false" title="Toggle anti-glare &amp; highlight detail recovery for reflective metal workpieces">
               ☀ Anti-Glare: OFF
             </button>
-            <button type="button" class="btn btn-sm" data-role="cam-btn-zoom" aria-pressed="false" title="Switch between full 1× enclosure view and 2× workpiece close-up">
+            <button type="button" class="btn btn-sm" data-role="cam-btn-zoom" aria-pressed="false" title="Toggle zoomed workpiece close-up (pinch/drag on mobile, drag/arrows/scroll on desktop)">
               🔍 Zoom: 1×
             </button>
           </div>
@@ -441,11 +487,27 @@
       </div>
 
       <div class="cam-body" data-role="cam-body" hidden>
-        <div class="cam-stage">
-          <img class="cam-stream-img" data-role="cam-stream-img" alt="Makera Z1 live enclosure camera feed" hidden />
+        <div class="cam-stage" data-role="cam-stage">
+          <img class="cam-stream-img" data-role="cam-stream-img" alt="Makera Z1 live enclosure camera feed" draggable="false" hidden />
           <div class="cam-overlay" data-role="cam-overlay">
             <span class="cam-overlay-text" data-role="cam-overlay-text">Connecting…</span>
           </div>
+        </div>
+        <div class="cam-pan-toolbar" data-role="cam-pan-toolbar" hidden>
+          <div class="cam-pan-group" role="group" aria-label="Pan zoomed camera view">
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-pan-left" title="Pan left" aria-label="Pan camera left">◀</button>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-pan-up" title="Pan up" aria-label="Pan camera up">▲</button>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-pan-down" title="Pan down" aria-label="Pan camera down">▼</button>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-pan-right" title="Pan right" aria-label="Pan camera right">▶</button>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-pan-center" title="Center zoomed view" aria-label="Center zoomed view">⌖ Center</button>
+          </div>
+          <div class="cam-zoom-group" role="group" aria-label="Camera zoom level">
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+            <span class="cam-zoom-readout" data-role="cam-zoom-readout">2.0×</span>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" class="btn btn-sm cam-pan-btn" data-role="cam-zoom-reset" title="Reset to full 1× view" aria-label="Reset zoom to 1x">1× Reset</button>
+          </div>
+          <span class="cam-pan-hint" data-role="cam-pan-hint">Drag feed to pan · Scroll to zoom</span>
         </div>
       </div>
     </section>
@@ -519,6 +581,7 @@
             <div style="margin-top:8px; font-size:12px; font-family:var(--font-mono); word-break:break-all; color:var(--text-sub);" id="quickLanUrlBox">
               LAN URL: <span id="quickLanUrlText">…</span>
             </div>
+            <div class="fw-mismatch-banner" data-role="fw-mismatch-banner" hidden></div>
           </div>
 
           <div style="display:flex; gap:8px; flex-wrap:wrap;">

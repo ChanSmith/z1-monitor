@@ -1,11 +1,14 @@
 package com.z1monitor.widget
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +58,10 @@ class MainActivity : Activity() {
     private var cameraZoom2x: Boolean = false
     private var cameraController: Z1CameraStreamController? = null
 
+    // Foreground Real-Time Push (SSE /api/monitor/events + LAN UDP :8422)
+    private var sseStreamClient: Z1SseStreamClient? = null
+    private var udpPushListener: Z1UdpPushListener? = null
+
     private val durationFormatKeys = listOf(
         Z1Prefs.FMT_HMS_LETTERS,
         Z1Prefs.FMT_COLON,
@@ -64,6 +71,15 @@ class MainActivity : Activity() {
         "12m34s (h/m/s — Default)",
         "12:34 (colon)",
         "12m (compact)",
+    )
+    private val notifPromoteValues = listOf(0, 5, 10, 15, 30, -1)
+    private val notifPromoteLabels = listOf(
+        "Always silent",
+        "5 min before swap / finish",
+        "10 min before swap / finish (Default)",
+        "15 min before swap / finish",
+        "30 min before swap / finish",
+        "Always prominent (like Clock)",
     )
 
     private val pollRunnable = object : Runnable {
@@ -82,12 +98,17 @@ class MainActivity : Activity() {
     }
 
     private lateinit var tvRouteBadge: TextView
+    private lateinit var btnRefreshNow: Button
     private lateinit var btnToggleSettings: Button
     private lateinit var settingsPanel: LinearLayout
     private lateinit var etUrl: EditText
     private lateinit var etRemoteUrl: EditText
     private lateinit var spDurationFmt: Spinner
     private lateinit var cb24h: CheckBox
+    private lateinit var cbPersistentNotif: CheckBox
+    private lateinit var cbToolAlarm: CheckBox
+    private lateinit var cbFinishAlarm: CheckBox
+    private lateinit var spNotifPromote: Spinner
     private lateinit var btnSave: Button
     private lateinit var btnOpenWeb: Button
     private lateinit var btnToggleKeys: Button
@@ -121,6 +142,10 @@ class MainActivity : Activity() {
     private lateinit var tvTelemLine2: TextView
     private lateinit var layoutToolsList: LinearLayout
     private lateinit var layoutOpsList: LinearLayout
+    private var lastToolsSig: String = ""
+    private val toolRowViews = mutableListOf<TextView>()
+    private var lastOpsSig: String = ""
+    private val opRowTextViews = mutableListOf<TextView>()
 
     // Enclosure Camera Views
     private lateinit var tvCamStatus: TextView
@@ -158,6 +183,8 @@ class MainActivity : Activity() {
     private lateinit var btnAbortModeToggle: Button
     private lateinit var btnCtrlToJob: Button
     private lateinit var btnCtrlUnlockJog: Button
+    private lateinit var btnCtrlQuickMove: Button
+    private lateinit var btnCtrlPauseAfterOp: Button
     private lateinit var btnStep01: Button
     private lateinit var btnStep1: Button
     private lateinit var btnStep10: Button
@@ -202,6 +229,16 @@ class MainActivity : Activity() {
         }
     }
 
+    private val followUpRefreshRunnables = mutableListOf<Runnable>()
+
+    private fun cancelFollowUpRefreshes() {
+        uiHandler.removeCallbacks(quickRefreshRunnable)
+        for (r in followUpRefreshRunnables) {
+            uiHandler.removeCallbacks(r)
+        }
+        followUpRefreshRunnables.clear()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -227,12 +264,22 @@ class MainActivity : Activity() {
         ViewCompat.requestApplyInsets(mainScroll)
 
         tvRouteBadge = findViewById(R.id.tv_route_badge)
+        btnRefreshNow = findViewById(R.id.btn_refresh_now)
         btnToggleSettings = findViewById(R.id.btn_toggle_settings)
+        btnRefreshNow.setOnClickListener {
+            uiHandler.removeCallbacks(pollRunnable)
+            refreshLiveMonitor(forcePair = false, scheduleNext = true, forceLanProbe = true)
+            sseStreamClient?.reconnectNow()
+        }
         settingsPanel = findViewById(R.id.layout_settings_panel)
         etUrl = findViewById(R.id.et_server_url)
         etRemoteUrl = findViewById(R.id.et_remote_url)
         spDurationFmt = findViewById(R.id.sp_duration_format)
         cb24h = findViewById(R.id.cb_use_24h)
+        cbPersistentNotif = findViewById(R.id.cb_persistent_notif)
+        cbToolAlarm = findViewById(R.id.cb_tool_alarm)
+        cbFinishAlarm = findViewById(R.id.cb_finish_alarm)
+        spNotifPromote = findViewById(R.id.sp_notif_promote)
         btnSave = findViewById(R.id.btn_save_refresh)
         btnOpenWeb = findViewById(R.id.btn_open_web)
         btnToggleKeys = findViewById(R.id.btn_toggle_keys)
@@ -341,6 +388,8 @@ class MainActivity : Activity() {
         btnAbortModeToggle = findViewById(R.id.btn_abort_mode_toggle)
         btnCtrlToJob = findViewById(R.id.btn_ctrl_to_job)
         btnCtrlUnlockJog = findViewById(R.id.btn_ctrl_unlock_jog)
+        btnCtrlQuickMove = findViewById(R.id.btn_ctrl_quick_move)
+        btnCtrlPauseAfterOp = findViewById(R.id.btn_ctrl_pause_after_op)
         btnStep01 = findViewById(R.id.btn_step_01)
         btnStep1 = findViewById(R.id.btn_step_1)
         btnStep10 = findViewById(R.id.btn_step_10)
@@ -366,12 +415,68 @@ class MainActivity : Activity() {
         }
         spDurationFmt.adapter = fmtAdapter
 
+        val promoteAdapter = ArrayAdapter(
+            this,
+            R.layout.spinner_item,
+            notifPromoteLabels,
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spNotifPromote.adapter = promoteAdapter
+
         val savedLan = Z1Prefs.getServerUrl(this)
         val savedDurFmt = Z1Prefs.getDurationFormat(this)
+        val savedPromote = Z1Prefs.getNotifPromoteMinutes(this)
         etUrl.setText(savedLan)
         etRemoteUrl.setText(Z1Prefs.getRemoteUrl(this))
         cb24h.isChecked = Z1Prefs.isUse24h(this)
+        cbPersistentNotif.isChecked = Z1Prefs.isPersistentNotifEnabled(this)
+        cbToolAlarm.isChecked = Z1Prefs.isToolChangeAlarmEnabled(this)
+        cbFinishAlarm.isChecked = Z1Prefs.isJobFinishAlarmEnabled(this)
         spDurationFmt.setSelection(durationFormatKeys.indexOf(savedDurFmt).coerceAtLeast(0))
+        spNotifPromote.setSelection(notifPromoteValues.indexOf(savedPromote).let { if (it >= 0) it else 2 })
+
+        Z1MonitorNotificationService.ensureChannels(this)
+        cbPersistentNotif.setOnCheckedChangeListener { _, isChecked ->
+            Z1Prefs.setPersistentNotifEnabled(this, isChecked)
+            if (isChecked) {
+                ensurePersistentNotificationRunning(requestPermissionIfNeeded = true)
+            } else {
+                Z1MonitorNotificationService.stop(this)
+            }
+        }
+        cbToolAlarm.setOnCheckedChangeListener { _, isChecked ->
+            Z1Prefs.setToolChangeAlarmEnabled(this, isChecked)
+            if (!isChecked) {
+                Z1MonitorNotificationService.silenceAlarm(this)
+            }
+            Z1MonitorNotificationService.syncFromApp(this)
+        }
+        cbFinishAlarm.setOnCheckedChangeListener { _, isChecked ->
+            Z1Prefs.setJobFinishAlarmEnabled(this, isChecked)
+            if (!isChecked) {
+                Z1MonitorNotificationService.silenceAlarm(this)
+            }
+            Z1MonitorNotificationService.syncFromApp(this)
+        }
+        spNotifPromote.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                val mins = notifPromoteValues.getOrElse(position) { 10 }
+                if (Z1Prefs.getNotifPromoteMinutes(this@MainActivity) != mins) {
+                    Z1Prefs.setNotifPromoteMinutes(this@MainActivity, mins)
+                    Z1MonitorNotificationService.syncFromApp(this@MainActivity)
+                }
+            }
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        if (Z1Prefs.isPersistentNotifEnabled(this)) {
+            ensurePersistentNotificationRunning(requestPermissionIfNeeded = true)
+        }
 
         if (savedLan == Z1Prefs.DEFAULT_SERVER_URL && Z1Prefs.getPinnedFingerprint(this).isEmpty()) {
             settingsPanel.visibility = View.VISIBLE
@@ -404,6 +509,9 @@ class MainActivity : Activity() {
             etUrl.setText(normLan)
             etRemoteUrl.setText(normRemote)
             Z1Prefs.saveSettings(this, normLan, normRemote, use24h, selFmt)
+            if (Z1Prefs.isPersistentNotifEnabled(this)) {
+                ensurePersistentNotificationRunning(requestPermissionIfNeeded = false)
+            }
             refreshLiveMonitor(forcePair = true, scheduleNext = true)
         }
 
@@ -421,12 +529,22 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        cbPersistentNotif.isChecked = Z1Prefs.isPersistentNotifEnabled(this)
+        cbToolAlarm.isChecked = Z1Prefs.isToolChangeAlarmEnabled(this)
+        cbFinishAlarm.isChecked = Z1Prefs.isJobFinishAlarmEnabled(this)
+        if (Z1Prefs.isPersistentNotifEnabled(this) &&
+            Z1MonitorNotificationService.hasNotificationPermission(this)
+        ) {
+            Z1MonitorNotificationService.silenceAlarm(this)
+            Z1MonitorNotificationService.start(this)
+        }
         hydrateFromSharedCache()
         pollingActive = true
         uiHandler.removeCallbacks(pollRunnable)
         uiHandler.removeCallbacks(tickRunnable)
         uiHandler.post(pollRunnable)
         uiHandler.post(tickRunnable)
+        startLivePushClients()
         if (cameraEnabled) {
             cameraController?.start(cameraEnhance, cameraZoom2x)
         }
@@ -437,8 +555,9 @@ class MainActivity : Activity() {
         pollingActive = false
         uiHandler.removeCallbacks(pollRunnable)
         uiHandler.removeCallbacks(tickRunnable)
-        uiHandler.removeCallbacks(quickRefreshRunnable)
+        cancelFollowUpRefreshes()
         cancelAbortGuard()
+        stopLivePushClients()
         cameraController?.stop(emitOffState = false)
     }
 
@@ -449,9 +568,71 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopLivePushClients()
         cameraController?.shutdown()
         cameraController = null
         super.onDestroy()
+    }
+
+    private fun startLivePushClients() {
+        if (sseStreamClient == null) {
+            val appCtx = applicationContext
+            sseStreamClient = Z1SseStreamClient(appCtx) { snap ->
+                Z1WidgetProvider.syncWidgetsFromApp(appCtx, snap)
+                Z1MonitorNotificationService.syncFromApp(appCtx, snap)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    lastGoodSnap = snap
+                    lostSinceEpochMs = 0L
+                    lastErrorMsg = null
+                    isFetching = false
+                    renderCurrentState()
+                }
+            }
+        }
+        sseStreamClient?.start()
+
+        if (udpPushListener == null) {
+            udpPushListener = Z1UdpPushListener { _, _, _ ->
+                runOnUiThread {
+                    if (!pollingActive || isFinishing || isDestroyed) return@runOnUiThread
+                    sseStreamClient?.reconnectNow()
+                    scheduleQuickRefresh(120L)
+                }
+            }
+        }
+        udpPushListener?.start()
+    }
+
+    private fun stopLivePushClients() {
+        sseStreamClient?.stop()
+        udpPushListener?.stop()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted && Z1Prefs.isPersistentNotifEnabled(this)) {
+                Z1MonitorNotificationService.start(this)
+            } else if (!granted) {
+                Z1Prefs.setPersistentNotifEnabled(this, false)
+                cbPersistentNotif.isChecked = false
+            }
+        }
+    }
+
+    private fun ensurePersistentNotificationRunning(requestPermissionIfNeeded: Boolean) {
+        if (!Z1Prefs.isPersistentNotifEnabled(this)) return
+        if (Z1MonitorNotificationService.hasNotificationPermission(this)) {
+            Z1MonitorNotificationService.start(this)
+        } else if (requestPermissionIfNeeded && Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+        }
     }
 
     private fun hydrateFromSharedCache() {
@@ -476,28 +657,49 @@ class MainActivity : Activity() {
         val onWifi = Z1SummaryClient.isOnWifi(this)
         val snap = lastGoodSnap
         val stLow = snap?.state?.lowercase(Locale.US).orEmpty()
-        val isRunning = snap != null && snap.connected && stLow == "run"
-        val isLocal = snap != null && !snap.viaRemote && onWifi
+        val isToolWait = snap != null && snap.connected && (snap.tcWait || stLow == "tool")
+        val isPaused = snap != null && snap.connected && !isToolWait &&
+            stLow in setOf("hold", "pause", "door", "wait")
+        val isRunning = snap != null && snap.connected && stLow == "run" && !isToolWait
+        val isLocal = (snap == null || !snap.viaRemote) && onWifi
 
         if (snap != null && snap.xferActive) {
             return if (isLocal) 1_500L else 3_000L
         }
 
+        // Fast recovery during brief server restarts (first 5 minutes after losing connection)
+        val recentlyLost = lostSinceEpochMs > 0L &&
+            (System.currentTimeMillis() - lostSinceEpochMs) < 300_000L
+        if (recentlyLost) {
+            return if (onWifi) 15_000L else 30_000L
+        }
+
         return when {
-            isLocal && isRunning -> 60_000L // 1 min
-            isLocal -> 600_000L // 10 mins
-            onWifi && isRunning -> 1200_000L // 20 mins
-            onWifi -> 3600_000L // hourly -- not running; doesn't need frequent updates
-            isRunning -> 3600_000L // hourly -- running but not on wifi; lower to preserve battery
-            // Off local network (cellular) & idle / tool-change / no active job: drastically lower
-            else -> 14400_000L // 4-hourly
+            isLocal && (isToolWait || isPaused) -> 10_000L // 10s so tool-change / resume clears promptly
+            isLocal && isRunning -> 30_000L // 30s during active cut on LAN
+            isLocal -> 300_000L // 5 min when idle on LAN
+            onWifi && (isToolWait || isPaused) -> 20_000L
+            onWifi && isRunning -> 60_000L
+            onWifi -> 600_000L
+            isToolWait || isPaused -> 30_000L
+            isRunning -> 120_000L
+            else -> 1800_000L
         }
     }
 
-    private fun refreshLiveMonitor(forcePair: Boolean, scheduleNext: Boolean = false) {
+    companion object {
+        private const val REQ_POST_NOTIFICATIONS = 4109
+    }
+
+    private fun refreshLiveMonitor(
+        forcePair: Boolean,
+        scheduleNext: Boolean = false,
+        forceLanProbe: Boolean = false,
+    ) {
         val appCtx = applicationContext
         val lanUrl = Z1Prefs.getServerUrl(appCtx)
         isFetching = true
+        syncRefreshButtonUi()
         renderCurrentState()
 
         executor.execute {
@@ -509,9 +711,10 @@ class MainActivity : Activity() {
             }
             val snap = Z1SummaryClient.fetchSummary(
                 appCtx,
-                preferLanProbe = forcePair && canReachLanForPair,
+                preferLanProbe = (forcePair || forceLanProbe) && canReachLanForPair,
             )
             Z1WidgetProvider.syncWidgetsFromApp(appCtx, snap)
+            Z1MonitorNotificationService.syncFromApp(appCtx, snap)
 
             val autoRemote = Z1Prefs.getRemoteUrl(appCtx)
             val nowMs = System.currentTimeMillis()
@@ -519,6 +722,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 isFetching = false
+                syncRefreshButtonUi()
                 if (etRemoteUrl.text.isNullOrBlank() && autoRemote.isNotEmpty()) {
                     etRemoteUrl.setText(autoRemote)
                 }
@@ -548,7 +752,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun syncRefreshButtonUi() {
+        if (!::btnRefreshNow.isInitialized) return
+        btnRefreshNow.text = if (isFetching) "…" else "↻"
+        btnRefreshNow.alpha = if (isFetching) 0.55f else 1.0f
+    }
+
     private fun renderCurrentState() {
+        syncRefreshButtonUi()
         val use24h = Z1Prefs.isUse24h(this)
         val durFmt = Z1Prefs.getDurationFormat(this)
         val snap = lastGoodSnap
@@ -573,6 +784,7 @@ class MainActivity : Activity() {
 
         val interpRem = (snap.remSec - rawDeltaSec).coerceAtLeast(0)
         val interpTcEta = if (snap.tcHas) (snap.tcEtaSec - rawDeltaSec).coerceAtLeast(0) else 0
+        val interpSpEta = if (snap.spHas) (snap.spEtaSec - rawDeltaSec).coerceAtLeast(0) else 0
         val interpElap = if (isRunning) snap.elapSec + boundedDeltaSec else snap.elapSec
 
         // Connection-loss grace: 2 min on LAN, 5 min off local network
@@ -594,6 +806,8 @@ class MainActivity : Activity() {
             durFmt = durFmt,
             remSec = interpRem,
             tcEtaSec = interpTcEta,
+            spEtaSec = interpSpEta,
+            liveDeltaSec = rawDeltaSec,
             elapSec = interpElap,
             isLost = isLost,
             showStaleWarning = isLost && lostMs >= graceMs,
@@ -651,6 +865,8 @@ class MainActivity : Activity() {
         durFmt: String,
         remSec: Int,
         tcEtaSec: Int,
+        spEtaSec: Int,
+        liveDeltaSec: Int,
         elapSec: Int,
         isLost: Boolean,
         showStaleWarning: Boolean,
@@ -772,7 +988,8 @@ class MainActivity : Activity() {
             tvFinishDur.text = "Ready"
         }
 
-        // Tool swap block: ONLY shown when a tool swap is waiting or upcoming
+        // Tool swap / Scheduled pause block: shown when a tool swap or scheduled pause is waiting or upcoming
+        val spSooner = snap.spHas && (spEtaSec > 0 || !isLost) && (!snap.tcHas || spEtaSec <= tcEtaSec)
         if (snap.connected && isToolWait) {
             layoutSwapBlock.visibility = View.VISIBLE
             val tLbl = if (snap.tcTool > 0) "T${snap.tcTool}" else "Tool"
@@ -780,6 +997,22 @@ class MainActivity : Activity() {
             tvSwapClock.text = "INSERT $tLbl"
             tvSwapClock.setTextColor(red)
             tvSwapDur.text = snap.tcName.ifBlank { "Paused for tool swap" }
+        } else if (snap.connected && snap.spWait) {
+            layoutSwapBlock.visibility = View.VISIBLE
+            tvSwapLabel.text = "PAUSED AFTER OP"
+            tvSwapClock.text = "AUTO HOLD"
+            tvSwapClock.setTextColor(amber)
+            val opLbl = snap.spOp.ifBlank { snap.op.ifBlank { "Operation complete" } }
+            tvSwapDur.text = "Completed $opLbl · Resume or Abort"
+        } else if (snap.connected && spSooner) {
+            layoutSwapBlock.visibility = View.VISIBLE
+            tvSwapLabel.text = "SCHEDULED PAUSE"
+            tvSwapClock.text = Z1SummaryClient.formatWallClockOffset(spEtaSec, use24h)
+            tvSwapClock.setTextColor(amber)
+            val etaStr = Z1SummaryClient.formatDuration(spEtaSec, durFmt)
+            val opPart = if (snap.spOp.isNotBlank()) " · After ${snap.spOp}" else ""
+            val prefix = if (isLost) "~" else ""
+            tvSwapDur.text = "$prefix${etaStr} left$opPart"
         } else if (snap.connected && snap.tcHas && (tcEtaSec > 0 || !isLost)) {
             layoutSwapBlock.visibility = View.VISIBLE
             val tLbl = if (snap.tcTool > 0) "T${snap.tcTool}" else "Tool"
@@ -818,44 +1051,132 @@ class MainActivity : Activity() {
             snap.wz,
         )
 
-        // Ordered Tool Sheet
-        layoutToolsList.removeAllViews()
-        if (snap.tools.isEmpty()) {
-            layoutToolsList.addView(makeRowText("No tool sheet loaded.", muted))
+        // Ordered Tool Sheet (live 1 Hz countdown on active tool; reuse views to avoid flicker)
+        val toolsSig = if (snap.tools.isEmpty()) {
+            "empty"
         } else {
-            for (tool in snap.tools) {
-                val (badge, col) = when (tool.statusCode) {
-                    2 -> "[DONE]" to muted
-                    1 -> "[NOW]" to green
-                    else -> "[NEXT]" to amber
-                }
-                val right = if (tool.statusCode == 2) {
-                    "Done"
+            snap.tools.joinToString("|") { "${it.toolLabel}:${it.name}:${it.statusCode}" }
+        }
+        val toolLabels = snap.tools.map { tool ->
+            val (badge, col) = when (tool.statusCode) {
+                2 -> "[DONE]" to muted
+                1 -> "[NOW]" to green
+                else -> "[NEXT]" to amber
+            }
+            val right = if (tool.statusCode == 2) {
+                "Done"
+            } else {
+                val parsedSec = Z1SummaryClient.parseColonDurationSec(tool.eta)
+                if (parsedSec != null) {
+                    val liveSec = Z1SummaryClient.computeLiveItemEtaSec(
+                        baseSec = parsedSec,
+                        isActive = (tool.statusCode == 1),
+                        liveDeltaSec = liveDeltaSec,
+                    )
+                    Z1SummaryClient.formatDuration(liveSec, durFmt)
                 } else {
-                    val parsedSec = Z1SummaryClient.parseColonDurationSec(tool.eta)
-                    if (parsedSec != null) Z1SummaryClient.formatDuration(parsedSec, durFmt) else tool.eta
+                    tool.eta
                 }
-                layoutToolsList.addView(
-                    makeRowText("$badge ${tool.toolLabel} · ${tool.name}  ($right)", col),
-                )
+            }
+            "$badge ${tool.toolLabel} · ${tool.name}  ($right)" to col
+        }
+        if (toolsSig != lastToolsSig || toolRowViews.size != snap.tools.size) {
+            lastToolsSig = toolsSig
+            layoutToolsList.removeAllViews()
+            toolRowViews.clear()
+            if (snap.tools.isEmpty()) {
+                layoutToolsList.addView(makeRowText("No tool sheet loaded.", muted))
+            } else {
+                for ((label, col) in toolLabels) {
+                    val tv = makeRowText(label, col)
+                    toolRowViews.add(tv)
+                    layoutToolsList.addView(tv)
+                }
+            }
+        } else {
+            for (i in toolLabels.indices) {
+                val (label, col) = toolLabels[i]
+                toolRowViews[i].text = label
+                toolRowViews[i].setTextColor(col)
             }
         }
 
-        // Operations Timeline
-        layoutOpsList.removeAllViews()
-        if (snap.ops.isEmpty()) {
-            layoutOpsList.addView(makeRowText("No operations timeline loaded.", muted))
+        // Operations Timeline (live 1 Hz countdown on active op + 1-tap Scheduled Pause toggle;
+        // reuse views when structure unchanged so 1 Hz ticks never swallow button taps)
+        val opsSig = if (snap.ops.isEmpty()) {
+            "empty"
         } else {
-            for (op in snap.ops) {
-                val (badge, col) = when {
-                    op.done -> "[DONE]" to muted
-                    op.active -> "[NOW]" to green
-                    else -> "[NEXT]" to light
-                }
-                val right = if (op.done) "Done" else Z1SummaryClient.formatDuration(op.etaSec, durFmt)
-                layoutOpsList.addView(
-                    makeRowText("$badge T${op.toolNumber} · ${op.name}  ($right)", col),
+            snap.ops.joinToString("|") {
+                "${it.index}:${it.toolNumber}:${it.name}:${it.done}:${it.active}:${it.pauseAfter}:${it.pauseEligible}"
+            }
+        }
+        val opLabels = snap.ops.map { op ->
+            val (badge, col) = when {
+                op.done -> "[DONE]" to muted
+                op.active -> "[NOW]" to green
+                else -> "[NEXT]" to light
+            }
+            val right = if (op.done) {
+                "Done"
+            } else {
+                val liveOpSec = Z1SummaryClient.computeLiveItemEtaSec(
+                    baseSec = op.etaSec,
+                    isActive = op.active,
+                    liveDeltaSec = liveDeltaSec,
                 )
+                Z1SummaryClient.formatDuration(liveOpSec, durFmt)
+            }
+            "$badge T${op.toolNumber} · ${op.name}  ($right)" to col
+        }
+        if (opsSig != lastOpsSig || opRowTextViews.size != snap.ops.size) {
+            lastOpsSig = opsSig
+            layoutOpsList.removeAllViews()
+            opRowTextViews.clear()
+            if (snap.ops.isEmpty()) {
+                layoutOpsList.addView(makeRowText("No operations timeline loaded.", muted))
+            } else {
+                val density = resources.displayMetrics.density
+                for (i in snap.ops.indices) {
+                    val op = snap.ops[i]
+                    val (label, col) = opLabels[i]
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(0, (3 * density).toInt(), 0, (3 * density).toInt())
+                    }
+                    val tv = makeRowText(label, col).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    opRowTextViews.add(tv)
+                    row.addView(tv)
+                    if (op.pauseEligible || op.pauseAfter) {
+                        val btn = Button(this).apply {
+                            text = if (op.pauseAfter) "⏸ Armed" else "⏸ Pause"
+                            isAllCaps = false
+                            textSize = 11f
+                            setTextColor(Color.parseColor(if (op.pauseAfter) "#111827" else "#FDE68A"))
+                            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                                Color.parseColor(if (op.pauseAfter) "#F59E0B" else "#334155")
+                            )
+                            minWidth = 0
+                            minimumWidth = 0
+                            minHeight = (30 * density).toInt()
+                            minimumHeight = (30 * density).toInt()
+                            setPadding((8 * density).toInt(), (2 * density).toInt(), (8 * density).toInt(), (2 * density).toInt())
+                            setOnClickListener {
+                                toggleScheduledPauseForSegment(op.index, op.name)
+                            }
+                        }
+                        row.addView(btn)
+                    }
+                    layoutOpsList.addView(row)
+                }
+            }
+        } else {
+            for (i in opLabels.indices) {
+                val (label, col) = opLabels[i]
+                opRowTextViews[i].text = label
+                opRowTextViews[i].setTextColor(col)
             }
         }
     }
@@ -879,9 +1200,60 @@ class MainActivity : Activity() {
         uiHandler.postDelayed(clearToastRunnable, if (isError) 3600L else 2400L)
     }
 
+    private fun toggleScheduledPauseForSegment(segmentIndex: Int, opName: String) {
+        executor.execute {
+            val res = Z1SummaryClient.setScheduledPause(applicationContext, segmentIndex)
+            runOnUiThread {
+                if (res.ok) {
+                    showControlToast("Updated scheduled pause after $opName", isError = false)
+                    scheduleQuickRefresh(180L)
+                } else {
+                    showControlToast(res.message, isError = true)
+                }
+            }
+        }
+    }
+
+    private fun toggleScheduledPauseCurrentOp() {
+        executor.execute {
+            val res = Z1SummaryClient.togglePauseAfterCurrent(applicationContext)
+            runOnUiThread {
+                if (res.ok) {
+                    showControlToast("Toggled scheduled pause after current op", isError = false)
+                    scheduleQuickRefresh(180L)
+                } else {
+                    showControlToast(res.message, isError = true)
+                }
+            }
+        }
+    }
+
     private fun scheduleQuickRefresh(delayMs: Long = 320L) {
-        uiHandler.removeCallbacks(quickRefreshRunnable)
+        cancelFollowUpRefreshes()
         uiHandler.postDelayed(quickRefreshRunnable, delayMs)
+    }
+
+    private fun scheduleActionFollowUpRefreshes(action: String) {
+        cancelFollowUpRefreshes()
+        val actLow = action.trim().lowercase(Locale.US)
+        val delaysMs = if (actLow in setOf(
+                "abort", "hold", "suspend", "resume", "unlock",
+                "confirm_tool_change", "quick_move", "goto",
+            )
+        ) {
+            longArrayOf(400L, 1800L, 4000L)
+        } else {
+            longArrayOf(350L, 1500L)
+        }
+        for (delay in delaysMs) {
+            val r = Runnable {
+                if (pollingActive && !isFinishing && !isDestroyed) {
+                    refreshLiveMonitor(forcePair = false, scheduleNext = false)
+                }
+            }
+            followUpRefreshRunnables.add(r)
+            uiHandler.postDelayed(r, delay)
+        }
     }
 
     private fun setControlMode(jogMode: Boolean) {
@@ -970,7 +1342,7 @@ class MainActivity : Activity() {
                         showControlToast(successMsg, isError = false)
                     }
                     if (refreshAfter) {
-                        scheduleQuickRefresh(300L)
+                        scheduleActionFollowUpRefreshes(payload.optString("action", ""))
                     }
                 } else {
                     showControlToast(res.message, isError = true)
@@ -1138,6 +1510,34 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun openQuickMoveDialog() {
+        val snap = lastGoodSnap
+        if (snap == null || !snap.connected || !snap.jogOk) {
+            val st = snap?.state ?: "Offline"
+            showControlToast("Quick Move locked while machine is $st", isError = true)
+            return
+        }
+        val labels = arrayOf(
+            "Clearance",
+            "Work Origin",
+            "Anchor 1",
+            "Anchor 2",
+        )
+        val targets = arrayOf("clearance", "work_origin", "anchor1", "anchor2")
+        AlertDialog.Builder(this)
+            .setTitle("Quick Move")
+            .setItems(labels) { _, which ->
+                if (which in targets.indices) {
+                    val payload = JSONObject()
+                        .put("action", "quick_move")
+                        .put("target", targets[which])
+                    dispatchMachineAction(payload, "Quick Move → ${labels[which]}")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun wireCameraPanelListeners() {
         syncCameraButtonsUi()
         renderCameraState(CameraStreamState.OFF, null)
@@ -1249,7 +1649,8 @@ class MainActivity : Activity() {
 
         btnCtrlHoldResume.setOnClickListener {
             val stLow = lastGoodSnap?.state?.lowercase(Locale.US).orEmpty()
-            val isPaused = stLow == "hold" || stLow == "tool" || stLow == "door"
+            val isPaused = (lastGoodSnap?.tcWait == true) ||
+                stLow in setOf("hold", "pause", "tool", "door", "wait")
             val action = if (isPaused) "resume" else "suspend"
             val msg = if (isPaused) "Resume sent to CNC" else "Feed hold sent to CNC"
             dispatchMachineAction(JSONObject().put("action", action), msg)
@@ -1260,6 +1661,8 @@ class MainActivity : Activity() {
         }
         btnCtrlUnlockJob.setOnClickListener(unlockListener)
         btnCtrlUnlockJog.setOnClickListener(unlockListener)
+        btnCtrlQuickMove.setOnClickListener { openQuickMoveDialog() }
+        btnCtrlPauseAfterOp.setOnClickListener { toggleScheduledPauseCurrentOp() }
 
         btnAbortModeToggle.setOnClickListener {
             abortHoldMode = !abortHoldMode
@@ -1364,7 +1767,7 @@ class MainActivity : Activity() {
         val stLow = snap?.state?.lowercase(Locale.US).orEmpty()
         val isAlarm = connected && stLow == "alarm"
         val isWaitingTool = connected && (snap?.tcWait == true || stLow == "tool")
-        val isPaused = connected && (stLow == "hold" || stLow == "tool" || stLow == "door")
+        val isPaused = connected && (isWaitingTool || stLow in setOf("hold", "pause", "tool", "door", "wait"))
         val canJog = connected && (snap?.jogOk == true)
 
         btnCtrlConfirmTool.visibility = if (isWaitingTool) View.VISIBLE else View.GONE
@@ -1385,8 +1788,12 @@ class MainActivity : Activity() {
                 tvCtrlStatus.setTextColor(red)
             }
             ctrlJogMode && canJog -> {
-                tvCtrlStatus.text = if (stLow == "run" || stLow == "jog") "MOVING…" else "JOG READY"
-                tvCtrlStatus.setTextColor(green)
+                tvCtrlStatus.text = when {
+                    stLow == "run" || stLow == "jog" -> "MOVING…"
+                    isPaused -> "JOG READY (PAUSED)"
+                    else -> "JOG READY"
+                }
+                tvCtrlStatus.setTextColor(if (isPaused) amber else green)
             }
             ctrlJogMode -> {
                 tvCtrlStatus.text = "LOCKED (${snap?.state ?: "BUSY"})"
@@ -1432,9 +1839,38 @@ class MainActivity : Activity() {
             b.isEnabled = connected
         }
 
-        for (b in listOf(btnJogYm, btnJogYp, btnJogXm, btnJogXp, btnJogZp, btnJogZm)) {
+        for (b in listOf(btnJogYm, btnJogYp, btnJogXm, btnJogXp, btnJogZp, btnJogZm, btnCtrlQuickMove)) {
             b.isEnabled = canJog
         }
+        btnCtrlQuickMove.alpha = if (canJog) 1.0f else 0.5f
+        btnCtrlQuickMove.text = if (canJog) {
+            "📍 Quick Move"
+        } else {
+            val reason = when {
+                !connected -> "Offline"
+                isAlarm -> "Unlock first"
+                (snap?.rpm ?: 0) >= 10 -> "Spindle on"
+                else -> "Idle / Hold only"
+            }
+            "📍 Quick Move · $reason"
+        }
+
+        val spCurArmed = snap?.spCur == true
+        val spCurElig = snap?.spCurOk == true
+        val spCanToggle = snap != null && snap.reachable && (spCurArmed || spCurElig)
+        btnCtrlPauseAfterOp.isEnabled = spCanToggle
+        btnCtrlPauseAfterOp.alpha = if (spCanToggle) 1.0f else 0.5f
+        btnCtrlPauseAfterOp.text = when {
+            spCurArmed -> "⏸ Pause After Op: ARMED (Tap to Clear)"
+            spCurElig -> "⏸ Pause After Current Op"
+            else -> "⏸ Pause After Op · Unavailable"
+        }
+        btnCtrlPauseAfterOp.setTextColor(
+            Color.parseColor(if (spCurArmed) "#111827" else "#FDE68A"),
+        )
+        btnCtrlPauseAfterOp.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            Color.parseColor(if (spCurArmed) "#F59E0B" else "#1E293B"),
+        )
         viewXyJoystick.controlsEnabled = canJog
         viewZLever.controlsEnabled = canJog
         syncAbortButtonUi()

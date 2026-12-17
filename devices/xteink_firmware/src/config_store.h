@@ -56,11 +56,14 @@ static constexpr int8_t kPinSdEnable = 6;  // Active-LOW on X4 Classic
 static constexpr int8_t kPinSdEnable = -1;
 #endif
 
-static constexpr uint32_t kDefaultPollMs = 30000;  // Calm 30s default refresh interval
-static constexpr uint32_t kMinPollSec = 5;
-static constexpr uint32_t kMaxPollSec = 3600;
-static constexpr uint32_t kMinPollMs = kMinPollSec * 1000UL;   // 5000 ms
-static constexpr uint32_t kMaxPollMs = kMaxPollSec * 1000UL;   // 3600000 ms
+static constexpr uint32_t kDefaultPollMs = 30000;  // Calm 30s default poll interval
+static constexpr uint32_t kMinPollSec = 10;
+static constexpr uint32_t kMaxPollSec = 28800;     // 8 hours max poll interval
+static constexpr uint32_t kMinPollMs = kMinPollSec * 1000UL;   // 10000 ms
+static constexpr uint32_t kMaxPollMs = kMaxPollSec * 1000UL;   // 28800000 ms
+static constexpr uint16_t kDefaultScreenRefreshSec = 60;       // 1m local countdown refresh
+static constexpr uint16_t kDefaultIdleSleepMin = 120;          // 2h no-job idle auto-sleep
+static constexpr uint8_t kDefaultPollDynDiv = 2;               // 1/2 of remaining time
 
 // Tier 1: Pixel-exact 48,000-byte framebuffer cache on MicroSD (`/.z1_monitor/last_frame.bin`)
 static constexpr uint32_t kFrameCacheMagic = 0x5A314642UL;  // "Z1FB"
@@ -118,10 +121,13 @@ struct MonitorConfig {
   std::string wifiSource = "none";  // "z1_monitor.json", "CrossPoint wifi.json", or "ESP32 NVS"
   uint32_t pollMs = 30000;
   bool hasExplicitPoll = false;
+  bool pollDynamic = false;
+  uint8_t pollDynDiv = kDefaultPollDynDiv;
+  uint16_t screenRefreshSec = kDefaultScreenRefreshSec;
   bool allowMachineActions = false;
   uint8_t frontlightPct = 0;
   uint8_t frontlightWarmth = 50;
-  uint16_t idleSleepMin = 15;
+  uint16_t idleSleepMin = kDefaultIdleSleepMin;
   uint16_t fullRefreshEvery = 20;
 
   bool sdMounted = false;
@@ -134,14 +140,17 @@ struct MonitorConfig {
 
 struct RuntimePrefs {
   uint8_t viewIndex = 0;         // 0=overview, 1=clock, 2=tools, 3=ops, 4=preview, 5=camera, 6=control
-  uint32_t pollMs = 30000;       // 5s / 15s / 30s (default) / 1m / 2m / 5m (5000..3600000 ms)
+  uint32_t pollMs = 30000;       // Fixed presets: 10s..8h (10000..28800000 ms)
+  bool pollDynamic = false;      // true = dynamic fraction of remaining time (1/2..1/10)
+  uint8_t pollDynDiv = kDefaultPollDynDiv;  // 2=1/2, 3=1/3, 4=1/4, 5=1/5, 10=1/10
+  uint16_t screenRefreshSec = kDefaultScreenRefreshSec;  // 0=Off, 10/30/60/300/600/1800s local refresh
   bool frontlightOn = false;     // Separate ON/OFF toggle preserving saved frontlightPct
   uint8_t frontlightPct = 40;    // Saved brightness 5..100% (restored when turned back ON)
   uint8_t warmthPct = 50;        // 0..100% (Cool <-> Warm)
   bool darkMode = false;         // false = Light theme, true = Dark theme (0xFF panel invert)
   uint8_t orientation = 0;       // 0 = 0 deg landscape, 1 = 180 deg flipped landscape
   uint16_t lightTimeoutSec = 0;  // 0 = Never, 30 / 60 / 120 / 300 seconds
-  uint16_t sleepTimeoutMin = 15; // 0 = Never, 5 / 15 / 30 / 60 minutes
+  uint16_t sleepTimeoutMin = kDefaultIdleSleepMin;  // 0 = Never, 5..240m (default 120m = 2h)
   bool showPreviewPos = false;   // Static PREVIEW by default (0); toggled from PREVIEW tab
   bool abortHoldMode = false;    // false = double-tap to confirm Abort, true = hold 1.5s to confirm
   uint16_t camPollSec = 0;       // 0 = Manual Only (Off), presets: 0 / 30 / 60 / 120 / 300 seconds
@@ -181,6 +190,21 @@ inline uint32_t clampPollSecToMs(double rawSec) {
   if (!(rawSec >= static_cast<double>(kMinPollSec))) return kMinPollMs;
   if (rawSec >= static_cast<double>(kMaxPollSec)) return kMaxPollMs;
   return static_cast<uint32_t>(rawSec * 1000.0 + 0.5);
+}
+
+inline uint8_t clampPollDynDiv(int rawDiv) {
+  if (rawDiv <= 2) return 2;
+  if (rawDiv == 3) return 3;
+  if (rawDiv == 4) return 4;
+  if (rawDiv <= 7) return 5;
+  return 10;
+}
+
+inline uint16_t clampScreenRefreshSec(long rawSec) {
+  if (rawSec <= 0) return 0;
+  if (rawSec < 10) return 10;
+  if (rawSec > 1800) return 1800;
+  return static_cast<uint16_t>(rawSec);
 }
 
 inline std::string trimCopy(const std::string& s) {
@@ -472,11 +496,21 @@ class Store {
                   : 40;
         }
       }
+      outPrefs.pollDynamic = prefs.isKey("poll_dyn") ? (prefs.getUChar("poll_dyn", 0) != 0) : cfg.pollDynamic;
+      outPrefs.pollDynDiv = detail::clampPollDynDiv(
+          prefs.isKey("poll_div") ? prefs.getUChar("poll_div", cfg.pollDynDiv) : cfg.pollDynDiv);
+      outPrefs.screenRefreshSec = detail::clampScreenRefreshSec(
+          prefs.isKey("scr_ref") ? prefs.getUShort("scr_ref", cfg.screenRefreshSec) : cfg.screenRefreshSec);
       outPrefs.warmthPct = std::min<uint8_t>(100, prefs.getUChar("warmth", cfg.frontlightWarmth));
       outPrefs.darkMode = (prefs.getUChar("dark", 0) != 0);
       outPrefs.orientation = prefs.getUChar("orient", 0) & 1U;
       outPrefs.lightTimeoutSec = prefs.getUShort("lt_to", 0);
-      outPrefs.sleepTimeoutMin = prefs.getUShort("slp_to", cfg.idleSleepMin);
+      if (prefs.getUChar("slp_v2", 0) == 1 && prefs.isKey("slp_to")) {
+        outPrefs.sleepTimeoutMin = prefs.getUShort("slp_to", cfg.idleSleepMin);
+      } else {
+        outPrefs.sleepTimeoutMin = cfg.idleSleepMin;
+        syncPollToNvs = true;
+      }
       outPrefs.showPreviewPos = (prefs.getUChar("show_pos", 0) != 0);
       outPrefs.abortHoldMode = (prefs.getUChar("ab_hld", 0) != 0);
       outPrefs.camPollSec = prefs.getUShort("cam_pol", 0);
@@ -486,6 +520,9 @@ class Store {
     } else {
       outPrefs.viewIndex = 0;
       outPrefs.pollMs = cfg.pollMs;
+      outPrefs.pollDynamic = cfg.pollDynamic;
+      outPrefs.pollDynDiv = detail::clampPollDynDiv(cfg.pollDynDiv);
+      outPrefs.screenRefreshSec = detail::clampScreenRefreshSec(cfg.screenRefreshSec);
       outPrefs.frontlightOn = (cfg.frontlightPct > 0);
       outPrefs.frontlightPct =
           (cfg.frontlightPct > 0) ? std::max<uint8_t>(5, std::min<uint8_t>(100, cfg.frontlightPct))
@@ -507,8 +544,13 @@ class Store {
       Preferences wprefs;
       if (wprefs.begin("z1mon", /*readOnly=*/false)) {
         wprefs.putUChar("poll_v2", 1);
+        wprefs.putUChar("slp_v2", 1);
         wprefs.putULong("poll_ms", outPrefs.pollMs);
         wprefs.putULong("lastCfgPoll", newCfgPollMarker);
+        wprefs.putUChar("poll_dyn", outPrefs.pollDynamic ? 1 : 0);
+        wprefs.putUChar("poll_div", outPrefs.pollDynDiv);
+        wprefs.putUShort("scr_ref", outPrefs.screenRefreshSec);
+        wprefs.putUShort("slp_to", outPrefs.sleepTimeoutMin);
         wprefs.end();
       }
     }
@@ -519,8 +561,12 @@ class Store {
     Preferences prefs;
     if (prefs.begin("z1mon", /*readOnly=*/false)) {
       prefs.putUChar("poll_v2", 1);
+      prefs.putUChar("slp_v2", 1);
       prefs.putUChar("view", p.viewIndex % static_cast<uint8_t>(z1_layout::kTabCount));
       prefs.putULong("poll_ms", detail::clampPollMs(static_cast<double>(p.pollMs)));
+      prefs.putUChar("poll_dyn", p.pollDynamic ? 1 : 0);
+      prefs.putUChar("poll_div", detail::clampPollDynDiv(p.pollDynDiv));
+      prefs.putUShort("scr_ref", detail::clampScreenRefreshSec(p.screenRefreshSec));
       prefs.putUChar("lt_on", p.frontlightOn ? 1 : 0);
       prefs.putUChar("light", std::max<uint8_t>(5, std::min<uint8_t>(100, p.frontlightPct)));
       prefs.putUChar("warmth", std::min<uint8_t>(100, p.warmthPct));
@@ -557,9 +603,13 @@ class Store {
       prefs.putUShort("cfg_full", cfg.fullRefreshEvery);
 
       prefs.putUChar("poll_v2", 1);
+      prefs.putUChar("slp_v2", 1);
       prefs.putUChar("view", p.viewIndex % static_cast<uint8_t>(z1_layout::kTabCount));
       prefs.putULong("poll_ms", clampedPollMs);
       prefs.putULong("lastCfgPoll", pollSec * 1000UL);
+      prefs.putUChar("poll_dyn", p.pollDynamic ? 1 : 0);
+      prefs.putUChar("poll_div", detail::clampPollDynDiv(p.pollDynDiv));
+      prefs.putUShort("scr_ref", detail::clampScreenRefreshSec(p.screenRefreshSec));
       prefs.putUChar("lt_on", p.frontlightOn ? 1 : 0);
       prefs.putUChar("light", std::max<uint8_t>(5, std::min<uint8_t>(100, p.frontlightPct)));
       prefs.putUChar("warmth", std::min<uint8_t>(100, p.warmthPct));
@@ -585,6 +635,9 @@ class Store {
       doc["ssid"] = cfg.ssid;
       doc["password"] = cfg.password;
       doc["poll_sec"] = pollSec;
+      doc["poll_dynamic"] = p.pollDynamic;
+      doc["poll_dyn_div"] = detail::clampPollDynDiv(p.pollDynDiv);
+      doc["screen_refresh_sec"] = detail::clampScreenRefreshSec(p.screenRefreshSec);
       doc["allow_machine_actions"] = cfg.allowMachineActions;
       doc["frontlight_pct"] = p.effectiveFrontlightPct();
       doc["frontlight_warmth"] = p.warmthPct;
@@ -766,6 +819,15 @@ class Store {
     if (detail::parseJsonNumber(doc["poll_sec"], pollVal)) {
       cfg.pollMs = detail::clampPollSecToMs(pollVal);
       cfg.hasExplicitPoll = true;
+    }
+    if (doc["poll_dynamic"].is<bool>()) {
+      cfg.pollDynamic = doc["poll_dynamic"].as<bool>();
+    }
+    if (doc["poll_dyn_div"].is<int>()) {
+      cfg.pollDynDiv = detail::clampPollDynDiv(doc["poll_dyn_div"].as<int>());
+    }
+    if (doc["screen_refresh_sec"].is<int>()) {
+      cfg.screenRefreshSec = detail::clampScreenRefreshSec(doc["screen_refresh_sec"].as<int>());
     }
     if (doc["allow_machine_actions"].is<bool>()) {
       cfg.allowMachineActions = doc["allow_machine_actions"].as<bool>();

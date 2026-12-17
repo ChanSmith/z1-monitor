@@ -292,6 +292,46 @@
     return [buildCtrlMultiFrame("G90"), buildCtrlMultiFrame(parts.join(" "))];
   }
 
+  const QUICK_MOVE_TARGETS = {
+    clearance: "M496.1",
+    work_origin: "M496.2",
+    anchor1: "M496.3",
+    anchor2: "M496.4",
+  };
+
+  const QUICK_MOVE_ALIASES = {
+    clearance: "clearance",
+    park: "clearance",
+    "m496.1": "clearance",
+    work_origin: "work_origin",
+    "work-origin": "work_origin",
+    workorigin: "work_origin",
+    origin: "work_origin",
+    "m496.2": "work_origin",
+    anchor1: "anchor1",
+    anchor_1: "anchor1",
+    "anchor-1": "anchor1",
+    "m496.3": "anchor1",
+    anchor2: "anchor2",
+    anchor_2: "anchor2",
+    "anchor-2": "anchor2",
+    "m496.4": "anchor2",
+  };
+
+  function normalizeQuickMoveTarget(target) {
+    const raw = String(target || "").trim().toLowerCase();
+    const canon = QUICK_MOVE_ALIASES[raw];
+    if (!canon) {
+      throw new Error(`Unsupported quick_move target '${target}'. Expected clearance, work_origin, anchor1, or anchor2`);
+    }
+    return { target: canon, gcode: QUICK_MOVE_TARGETS[canon] };
+  }
+
+  function buildQuickMoveFrame(target) {
+    const { gcode } = normalizeQuickMoveTarget(target);
+    return buildCtrlMultiFrame(gcode);
+  }
+
   class FrameStreamDecoder {
     constructor() {
       this._buf = [];
@@ -1002,12 +1042,13 @@
     canManualJog() {
       if (!this.connected) return false;
       const stLow = String(this.telem.state || "").toLowerCase();
+      if (this.telem.rpm >= 10) return false;
+      if (stLow === "hold" || stLow === "pause") return true;
       const hasJob =
         Boolean(this.sdFilename) ||
         this.telem.has_p_field ||
         this.telem.played_lines > 0 ||
-        this.telem.file_pct > 0 ||
-        this.telem.rpm >= 10;
+        this.telem.file_pct > 0;
       if (hasJob) return false;
       if (stLow === "idle" || stLow === "check" || stLow === "jog") return true;
       if (stLow === "run") return performance.now() - this._lastManualJogMono <= 10000;
@@ -1130,6 +1171,13 @@
                     this.sdFilename = null;
                     this.sdPath = null;
                   }
+                  this.onUpdate();
+                }
+              } else if (frm.ptype === PTYPE_DIAG_RES) {
+                const txt = textDecoder.decode(frm.payload);
+                const mLight = txt.match(/\|G:\s*([01])/);
+                if (mLight) {
+                  this.lightOn = mLight[1] === "1";
                   this.onUpdate();
                 }
               } else if (this._rpcBusy) {
@@ -1259,6 +1307,9 @@
         throw new Error(`Unsupported control action: ${action}`);
       }
       await this._writeBytes(pkt);
+      if (act === "resume" && String(this.telem.state || "").toLowerCase() === "hold") {
+        await this._writeBytes(buildFrame(PTYPE_CTRL_SINGLE, new Uint8Array([0x7e]))).catch(() => {});
+      }
       await this._writeBytes(buildFrame(PTYPE_CTRL_SINGLE, new Uint8Array([0x3f]))).catch(() => {});
     }
 
@@ -1278,9 +1329,18 @@
       return c;
     }
 
+    async setLight(on) {
+      const target = Boolean(on);
+      await this._writeBytes(buildCtrlMultiFrame(target ? "M821" : "M822"));
+      this.lightOn = target;
+      this.onUpdate();
+      await this._writeBytes(buildCtrlMultiFrame("diagnose")).catch(() => {});
+      return target;
+    }
+
     async sendJog(opts) {
       if (!this.canManualJog()) {
-        throw new Error(`Jog blocked while machine is ${this.telem.state} (must be Idle)`);
+        throw new Error(`Jog blocked while machine is ${this.telem.state} (must be Idle or Hold/Pause)`);
       }
       this._lastManualJogMono = performance.now();
       const frames = buildJogFrames(opts);
@@ -1292,7 +1352,7 @@
 
     async sendGoto(opts) {
       if (!this.canManualJog()) {
-        throw new Error(`Goto blocked while machine is ${this.telem.state} (must be Idle)`);
+        throw new Error(`Goto blocked while machine is ${this.telem.state} (must be Idle or Hold/Pause)`);
       }
       this._lastManualJogMono = performance.now();
       const frames = buildGotoFrames(opts);
@@ -1300,6 +1360,16 @@
         await this._writeBytes(f);
         await new Promise((r) => setTimeout(r, 15));
       }
+    }
+
+    async sendQuickMove(target) {
+      if (!this.canManualJog()) {
+        throw new Error(`Quick Move blocked while machine is ${this.telem.state} (must be Idle or Hold/Pause)`);
+      }
+      const info = normalizeQuickMoveTarget(target);
+      this._lastManualJogMono = performance.now();
+      await this._writeBytes(buildCtrlMultiFrame(info.gcode));
+      return info;
     }
 
     async listSdFiles(directory = "/sd/gcodes") {
@@ -1625,6 +1695,7 @@
       this.demoSpeedMult = 1.0;
       this.demoFeedOv = 100.0;
       this.demoSpindleOv = 100.0;
+      this.demoLightOn = true;
       this.demoBaseSec = 0.0;
       this.demoElapsedSec = 0.0;
       this.demoLine = 0;
@@ -1798,18 +1869,36 @@
         } else if (act === "confirm_tool_change" || act === "tool_change_confirm") {
           if (this.demoState !== "Tool") throw new Error(`Not waiting for a tool change (state: ${this.demoState})`);
           this.demoAction("resume_tool");
+        } else if (act === "light_on") {
+          this.demoLightOn = true;
+          this.onChange();
+          return { ok: true, action: act, light_on: true };
+        } else if (act === "light_off") {
+          this.demoLightOn = false;
+          this.onChange();
+          return { ok: true, action: act, light_on: false };
+        } else if (act === "light_toggle") {
+          this.demoLightOn = !this.demoLightOn;
+          this.onChange();
+          return { ok: true, action: act, light_on: this.demoLightOn };
         } else if (act === "feed_up") this.demoFeedOv = clampOverridePct(this.demoFeedOv + 10);
         else if (act === "feed_down") this.demoFeedOv = clampOverridePct(this.demoFeedOv - 10);
         else if (act === "feed_reset") this.demoFeedOv = 100;
         else if (act === "spindle_up" || act === "speed_up") this.demoSpindleOv = clampOverridePct(this.demoSpindleOv + 10);
         else if (act === "spindle_down" || act === "speed_down") this.demoSpindleOv = clampOverridePct(this.demoSpindleOv - 10);
         else if (act === "spindle_reset" || act === "speed_reset") this.demoSpindleOv = 100;
-        else if (act === "jog" || act === "goto") {
+        else if (act === "jog" || act === "goto" || act === "quick_move") {
           if (this.demoState !== "Idle" && !this.demoPaused) {
-            throw new Error("Jog / Goto is only allowed while CNC is Idle or Paused");
+            throw new Error("Jog / Goto / Quick Move is only allowed while CNC is Idle or Paused");
           }
           if (act === "jog") buildJogFrames(payload);
-          else buildGotoFrames(payload);
+          else if (act === "goto") buildGotoFrames(payload);
+          else {
+            const info = normalizeQuickMoveTarget(payload?.target);
+            buildQuickMoveFrame(info.target);
+            this.onChange();
+            return { ok: true, action: "quick_move", target: info.target, gcode: info.gcode };
+          }
         } else {
           throw new Error(`Unsupported action: ${act}`);
         }
@@ -1827,6 +1916,11 @@
           throw new Error(`Machine is not waiting for a tool change (state: ${this.usb.telem.state})`);
         }
         await this.usb.confirmToolChange();
+      } else if (act === "light_on" || act === "light_off" || act === "light_toggle") {
+        const cur = typeof this.usb.lightOn === "boolean" ? this.usb.lightOn : true;
+        const target = act === "light_on" ? true : act === "light_off" ? false : !cur;
+        await this.usb.setLight(target);
+        return { ok: true, action: act, light_on: target };
       } else if (act === "feed_up") {
         await this.usb.setFeedOverride(this.usb.telem.feed_override_pct + 10);
       } else if (act === "feed_down") {
@@ -1843,6 +1937,9 @@
         await this.usb.sendJog(payload);
       } else if (act === "goto") {
         await this.usb.sendGoto(payload);
+      } else if (act === "quick_move") {
+        const info = await this.usb.sendQuickMove(payload?.target);
+        return { ok: true, action: "quick_move", target: info.target, gcode: info.gcode };
       } else {
         throw new Error(`Unsupported action: ${act}`);
       }
@@ -1932,8 +2029,9 @@
           est_sec_reported: tl ? tl.baseTotalSec : null,
           model_id: 3,
           blowing_mode: isRun,
+          light_on: Boolean(this.demoLightOn),
         };
-        jogOk = this.demoState === "Idle" || this.demoPaused;
+        jogOk = this.demoState === "Idle" || this.demoState === "Hold" || this.demoState === "Pause" || this.demoPaused;
       } else if (this.usb.connected) {
         const lt = this.usb.telem;
         conn = {
@@ -1967,6 +2065,7 @@
           est_sec_reported: null,
           model_id: lt.model_id,
           blowing_mode: lt.blowing_mode,
+          light_on: typeof this.usb.lightOn === "boolean" ? this.usb.lightOn : null,
         };
         jogOk = this.usb.canManualJog();
       } else {
@@ -2001,6 +2100,7 @@
           est_sec_reported: null,
           model_id: null,
           blowing_mode: false,
+          light_on: null,
         };
       }
 

@@ -1314,6 +1314,33 @@ class Canvas {
     }
   }
 
+  void drawRectGrey(int x, int y, int w, int h, int thickness = 2) {
+    if (!fb_ || w <= 0 || h <= 0) return;
+    for (int t = 0; t < thickness; ++t) {
+      for (int px = x + t; px < x + w - t; ++px) {
+        if (((px + y + t) & 1) == 0) setPixel(px, y + t, true);
+        if (((px + y + h - 1 - t) & 1) == 0) setPixel(px, y + h - 1 - t, true);
+      }
+      for (int py = y + t; py < y + h - t; ++py) {
+        if (((x + t + py) & 1) == 0) setPixel(x + t, py, true);
+        if (((x + w - 1 - t + py) & 1) == 0) setPixel(x + w - 1 - t, py, true);
+      }
+    }
+  }
+
+  void drawButtonDisabled(int x, int y, int w, int h, const char* title, const char* sub) {
+    fillRect(x, y, w, h, /*black=*/false);
+    drawRectGrey(x, y, w, h, 2);
+    const int innerW = std::max(8, w - 12);
+    if (sub && sub[0]) {
+      drawTextCenteredClipped(x + w / 2, y + 14, innerW, title, 2, /*black=*/true, /*grey=*/true);
+      drawTextCenteredClipped(x + w / 2, y + 40, innerW, sub, 1, /*black=*/true, /*grey=*/true);
+    } else {
+      drawTextCenteredClipped(x + w / 2, y + (h - 14) / 2, innerW, title, 2, /*black=*/true,
+                              /*grey=*/true);
+    }
+  }
+
   // Shared 800x480 bottom touch tab bar (`y = [436..480)`, 7 tabs from `z1_layout::kTabs`).
   void drawBottomTabBar(int activeTab) {
     const auto& bar = z1_layout::kTabBarRect;

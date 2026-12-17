@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "display_ui.h"
+#include "fw_version_gen.h"
 #include "z1_protocol.h"
 
 namespace {
@@ -1754,6 +1755,8 @@ void monitorEnrichmentTask(void* /* param */) {
                 const char* headerKeys[] = {"Date"};
                 http.collectHeaders(headerKeys, 1);
                 http.addHeader("X-Z1-UI", "0");
+                http.addHeader("X-Z1-FW-Version", Z1_FW_VERSION);
+                http.addHeader("X-Z1-Device", "pendant");
                 http.addHeader("X-Z1-Notify-Port", String(MONITOR_NOTIFY_UDP_PORT));
 
                 const int code = http.GET();
@@ -2091,8 +2094,7 @@ const char PENDANT_HTML[] PROGMEM = R"HTML(<!doctype html>
   <div class="card">
     <h2>0xA1 Realtime Controls</h2>
     <div class="row">
-      <button class="warn" onclick="ctrl('hold')">Pause / Hold (!)</button>
-      <button class="ok" onclick="ctrl('resume')">Resume (~)</button>
+      <button id="btn_hold_resume" class="warn" onclick="ctrl(this.dataset.act || 'hold')">Hold (!)</button>
     </div>
     <div class="row">
       <button onclick="ctrl('feed_m10')">Feed -10%</button>
@@ -2139,6 +2141,14 @@ async function refresh(){
     : `Display ${d.power_state||'active'}`;
   document.getElementById('pwr').textContent = `${pwrSrc} · ${imuTxt}`;
   document.getElementById('state').textContent = `${t.state || 'Offline'} · ${(t.pct||0).toFixed(1)}%`;
+  const stLow = String(t.state || '').toLowerCase();
+  const isPaused = Boolean(m.tc_wait) || stLow === 'hold' || stLow === 'pause' || stLow === 'tool' || stLow === 'door' || stLow === 'wait';
+  const hrBtn = document.getElementById('btn_hold_resume');
+  if (hrBtn) {
+    hrBtn.dataset.act = isPaused ? 'resume' : 'hold';
+    hrBtn.className = isPaused ? 'ok' : 'warn';
+    hrBtn.textContent = isPaused ? 'Resume (~)' : 'Hold (!)';
+  }
   document.getElementById('job').textContent = m.job || d.sd_filename || 'Direct Z1 Telemetry';
   document.getElementById('eta').textContent =
     `Swap|Job Rem: ${m.tc_wait?'NOW':(m.tc_has?(m.tc_eta_sec+'s'):'--')} | ${m.rem_sec||0}s` +

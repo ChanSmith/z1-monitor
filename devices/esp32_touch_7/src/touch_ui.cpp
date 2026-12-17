@@ -374,6 +374,9 @@ constexpr z1_layout::Rect kWebExitBtn = {230, 368, 570, 434};
 // Jog / Movement Control Mode layout (inside CONTROL tab, 800x480 logical space)
 constexpr z1_layout::Rect kJogBackBtn = {14, 52, 128, 94};
 constexpr z1_layout::Rect kJogUnlockBtn = {134, 52, 234, 94};
+// Top-level Control tab Quick Move button (bottom of left coordinates panel)
+constexpr z1_layout::Rect kCtrlQuickMoveBtn = {34, 360, 200, 412};
+constexpr z1_layout::Rect kCtrlPauseAfterOpBtn = {210, 360, 376, 412};
 constexpr z1_layout::Rect kJogAxisCards[3] = {
     {14, 102, 234, 166}, // X
     {14, 174, 234, 238}, // Y
@@ -416,6 +419,32 @@ constexpr z1_layout::Rect kKeypadRelBtn = {452, 58, 576, 96};
 constexpr z1_layout::Rect kKeypadCloseBtn = {584, 58, 632, 96};
 constexpr z1_layout::Rect kKeypadDisplay = {172, 106, 628, 162};
 
+// Quick Move Preset Picker Modal (2-tap safety: QUICK -> preset -> auto-close)
+struct QuickMovePreset {
+  const char* target;
+  const char* label;
+  const char* sublabel;
+};
+
+constexpr QuickMovePreset kQuickMovePresets[4] = {
+    {"clearance",   "CLEARANCE",   "PARK"},
+    {"work_origin", "WORK ORIGIN", "X0 Y0"},
+    {"anchor1",     "ANCHOR 1",    "FIXTURE 1"},
+    {"anchor2",     "ANCHOR 2",    "FIXTURE 2"},
+};
+
+constexpr z1_layout::Rect kQuickMoveModal = {140, 72, 660, 412};
+constexpr z1_layout::Rect kQuickMoveCloseBtn = {600, 80, 648, 118};
+constexpr z1_layout::Rect kQuickMoveCancelBtn = {280, 354, 520, 398};
+
+z1_layout::Rect quickMoveBtnRect(int idx) {
+  const int row = idx / 2;
+  const int col = idx % 2;
+  const int16_t x0 = static_cast<int16_t>(160 + col * 246);
+  const int16_t y0 = static_cast<int16_t>(142 + row * 102);
+  return z1_layout::Rect{x0, y0, static_cast<int16_t>(x0 + 234), static_cast<int16_t>(y0 + 90)};
+}
+
 constexpr const char* kKeypadKeys[16] = {
     "7", "8", "9", "BKSP",
     "4", "5", "6", "CLR",
@@ -431,11 +460,25 @@ z1_layout::Rect keypadKeyRect(int idx) {
   return z1_layout::Rect{x0, y0, static_cast<int16_t>(x0 + 108), static_cast<int16_t>(y0 + 54)};
 }
 
+bool isStatePaused(const z1_client::MonitorState& st) {
+  return st.tcWait ||
+         st.state.equalsIgnoreCase("Hold") ||
+         st.state.equalsIgnoreCase("Pause") ||
+         st.state.equalsIgnoreCase("Tool") ||
+         st.state.equalsIgnoreCase("Door") ||
+         st.state.equalsIgnoreCase("Wait");
+}
+
 bool isCncIdleForJog(const z1_client::MonitorState& st, const UiContext& ctx, uint32_t nowMs) {
   if (!st.online || !st.machineConnected) return false;
   if (st.jogOk) return true;
-  if (st.state == "Idle" || st.state == "Check" || st.state == "Jog") return true;
-  if (st.state == "Run" && st.rpm < 10 && !st.tcWait && st.pct == 0 &&
+  if (st.rpm >= 10) return false;
+  if (st.state.equalsIgnoreCase("Idle") || st.state.equalsIgnoreCase("Check") ||
+      st.state.equalsIgnoreCase("Jog") || st.state.equalsIgnoreCase("Hold") ||
+      st.state.equalsIgnoreCase("Pause")) {
+    return true;
+  }
+  if (st.state.equalsIgnoreCase("Run") && !st.tcWait && st.pct == 0 &&
       ctx.lastManualJogMs != 0 && (nowMs - ctx.lastManualJogMs) < 8000u) {
     return true;
   }
@@ -510,9 +553,12 @@ void drawHeader(const Canvas& c,
   const uint16_t dotCol = st.online ? pal.emerald : (z1_client::isWifiConnected() ? pal.amber : pal.crimson);
   c.fillCircle(dotCx, dotCy, dotR, dotCol);
 
-  char ovBuf[32];
+  char ovBuf[36];
   uint16_t ovCol = pal.textMuted;
-  if (st.xferActive) {
+  if (st.fwMismatch) {
+    std::snprintf(ovBuf, sizeof(ovBuf), "FW!  F%d%% S%d%%", st.feedOv, st.spindleOv);
+    ovCol = pal.amber;
+  } else if (st.xferActive) {
     const char* dirTag = (st.xferDir == "ul") ? "UL" : "DL";
     std::snprintf(ovBuf, sizeof(ovBuf), "%s %d%%", dirTag, st.xferPct);
     ovCol = (st.xferDir == "ul") ? pal.amber : pal.accent;
@@ -726,8 +772,12 @@ void drawOverviewTab(const Canvas& c,
       c.w, c.h);
   c.fillRoundRect(leftCard, 10, pal.panel);
   c.drawRect(leftCard, pal.border, 1);
-  c.fillRoundRect(rightCard, 10, st.tcWait ? pal.amber : pal.panel);
-  c.drawRect(rightCard, st.tcWait ? pal.amber : pal.border, st.tcWait ? 2 : 1);
+  const bool spWaitBanner = !st.tcWait && st.spWait;
+  const bool spSooner = !st.tcWait && !spWaitBanner && st.spHas &&
+                        (!st.tcHas || st.spEtaSec <= st.tcEtaSec);
+  const bool rightAlert = st.tcWait || spWaitBanner;
+  c.fillRoundRect(rightCard, 10, rightAlert ? pal.amber : pal.panel);
+  c.drawRect(rightCard, rightAlert ? pal.amber : pal.border, rightAlert ? 2 : 1);
 
   const int16_t lblFont = z1_layout::scaleFontPx(13, c.w, c.h);
   const int16_t valFont = z1_layout::scaleFontPx(20, c.w, c.h);
@@ -743,16 +793,27 @@ void drawOverviewTab(const Canvas& c,
   c.drawTextClipped(static_cast<int16_t>(leftCard.x0 + 16), static_cast<int16_t>(leftCard.y0 + 38), static_cast<int16_t>(leftCard.width() - 32), toolLine, valFont, pal.text, true);
   c.drawTextClipped(static_cast<int16_t>(leftCard.x0 + 16), static_cast<int16_t>(leftCard.y0 + 76), static_cast<int16_t>(leftCard.width() - 32), st.opName.isEmpty() ? "Idle" : st.opName.c_str(), subFont, pal.accent, false);
 
-  const uint16_t swapTitleCol = st.tcWait ? pal.pillTextDark : pal.textMuted;
-  const uint16_t swapMainCol = st.tcWait ? pal.pillTextDark : pal.text;
+  const uint16_t swapTitleCol = rightAlert ? pal.pillTextDark : pal.textMuted;
+  const uint16_t swapMainCol = rightAlert ? pal.pillTextDark : pal.text;
+  const char* rightHdr = st.tcWait
+                             ? "PAUSED FOR TOOL SWAP"
+                             : (spWaitBanner ? "PAUSED AFTER OP"
+                                             : (spSooner ? "SCHEDULED PAUSE" : "NEXT TOOL SWAP"));
   c.drawText(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 12),
-             st.tcWait ? "PAUSED FOR TOOL SWAP" : "NEXT TOOL SWAP",
-             lblFont, swapTitleCol, true);
+             rightHdr, lblFont, swapTitleCol, true);
   if (st.tcWait) {
     char swapNow[64];
     std::snprintf(swapNow, sizeof(swapNow), "LOAD T%d NOW", st.tcTool);
     c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 38), static_cast<int16_t>(rightCard.width() - 32), swapNow, valFont, swapMainCol, true);
     c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 76), static_cast<int16_t>(rightCard.width() - 32), st.tcName.c_str(), subFont, swapMainCol, false);
+  } else if (spWaitBanner) {
+    c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 38), static_cast<int16_t>(rightCard.width() - 32), "AUTO HOLD ACTIVE", valFont, swapMainCol, true);
+    c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 76), static_cast<int16_t>(rightCard.width() - 32), st.spOp.isEmpty() ? "Resume or Abort" : st.spOp.c_str(), subFont, swapMainCol, false);
+  } else if (spSooner) {
+    char spEta[64];
+    std::snprintf(spEta, sizeof(spEta), "Pause in %s", z1_client::formatDuration(st.spEtaSec).c_str());
+    c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 38), static_cast<int16_t>(rightCard.width() - 32), spEta, valFont, pal.amber, true);
+    c.drawTextClipped(static_cast<int16_t>(rightCard.x0 + 16), static_cast<int16_t>(rightCard.y0 + 76), static_cast<int16_t>(rightCard.width() - 32), st.spOp.isEmpty() ? "After current op" : st.spOp.c_str(), subFont, pal.textMuted, false);
   } else if (st.tcHas) {
     char swapEta[64];
     std::snprintf(swapEta, sizeof(swapEta), "T%d in %s", st.tcTool, z1_client::formatDuration(st.tcEtaSec).c_str());
@@ -833,8 +894,12 @@ void drawClockTab(const Canvas& c,
       c.w, c.h);
   c.fillRoundRect(leftBox, 10, pal.panel);
   c.drawRect(leftBox, pal.border, 1);
-  c.fillRoundRect(rightBox, 10, st.tcWait ? pal.amber : pal.panel);
-  c.drawRect(rightBox, st.tcWait ? pal.amber : pal.border, 1);
+  const bool spWaitBox = !st.tcWait && st.spWait;
+  const bool spSoonerBox = !st.tcWait && !spWaitBox && st.spHas &&
+                           (!st.tcHas || st.spEtaSec <= st.tcEtaSec);
+  const bool boxAlert = st.tcWait || spWaitBox;
+  c.fillRoundRect(rightBox, 10, boxAlert ? pal.amber : pal.panel);
+  c.drawRect(rightBox, boxAlert ? pal.amber : pal.border, 1);
 
   const String nowClock = z1_client::hasWallClock()
                               ? z1_client::formatWallClock(z1_client::currentEpochSec(nowMs))
@@ -844,13 +909,24 @@ void drawClockTab(const Canvas& c,
   const String elapStr = String("ELAPSED ") + z1_client::formatDuration(st.elapSec);
   c.drawText(static_cast<int16_t>(leftBox.x0 + 18), static_cast<int16_t>(leftBox.y0 + 96), elapStr.c_str(), z1_layout::scaleFontPx(18, c.w, c.h), pal.textMuted, false);
 
-  const uint16_t rTitleCol = st.tcWait ? pal.pillTextDark : pal.textMuted;
+  const uint16_t rTitleCol = boxAlert ? pal.pillTextDark : pal.textMuted;
+  const char* rHdr = st.tcWait
+                         ? "TOOL SWAP REQUIRED"
+                         : (spWaitBox ? "PAUSED AFTER OP"
+                                      : (spSoonerBox ? "SCHEDULED PAUSE" : "NEXT TOOL SWAP"));
   c.drawText(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 14),
-             st.tcWait ? "TOOL SWAP REQUIRED" : "NEXT TOOL SWAP", lblFont, rTitleCol, true);
+             rHdr, lblFont, rTitleCol, true);
   if (st.tcWait) {
     char b[48];
     std::snprintf(b, sizeof(b), "LOAD T%d NOW", st.tcTool);
     c.drawText(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 48), b, z1_layout::scaleFontPx(30, c.w, c.h), pal.pillTextDark, true);
+  } else if (spWaitBox) {
+    c.drawText(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 44), "PAUSED", z1_layout::scaleFontPx(34, c.w, c.h), pal.pillTextDark, true);
+    c.drawTextClipped(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 96), static_cast<int16_t>(rightBox.width() - 36), st.spOp.isEmpty() ? "Resume or Abort" : st.spOp.c_str(), z1_layout::scaleFontPx(17, c.w, c.h), pal.pillTextDark, false);
+  } else if (spSoonerBox) {
+    const String etaStr = z1_client::formatDuration(st.spEtaSec);
+    c.drawText(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 44), etaStr.c_str(), z1_layout::scaleFontPx(34, c.w, c.h), pal.amber, true);
+    c.drawTextClipped(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 96), static_cast<int16_t>(rightBox.width() - 36), st.spOp.isEmpty() ? "After op ends" : st.spOp.c_str(), z1_layout::scaleFontPx(17, c.w, c.h), pal.textMuted, false);
   } else if (st.tcHas) {
     const String etaStr = z1_client::formatDuration(st.tcEtaSec);
     c.drawText(static_cast<int16_t>(rightBox.x0 + 18), static_cast<int16_t>(rightBox.y0 + 44), etaStr.c_str(), z1_layout::scaleFontPx(34, c.w, c.h), pal.amber, true);
@@ -957,8 +1033,21 @@ void drawOpsTab(const Canvas& c, const ThemePalette& pal, const z1_client::Monit
     const int16_t etaX = static_cast<int16_t>(sPill.x0 - z1_layout::scaleX(86, c.w));
     c.drawText(etaX, static_cast<int16_t>(rr.y0 + (rr.height() - font) / 2), etaStr.c_str(), font, oi.done ? pal.textMuted : pal.text, oi.active);
 
+    int16_t nameEnd = static_cast<int16_t>(etaX - 8);
+    if (oi.pauseAfter) {
+      const z1_layout::Rect pPill{
+          static_cast<int16_t>(etaX - z1_layout::scaleX(76, c.w)),
+          static_cast<int16_t>(rr.y0 + 6),
+          static_cast<int16_t>(etaX - 8),
+          static_cast<int16_t>(rr.y1 - 6),
+      };
+      c.fillRoundRect(pPill, 5, pal.amber);
+      c.drawTextCentered(pPill, "PAUSE", badgeFont, pal.pillTextDark, true);
+      nameEnd = static_cast<int16_t>(pPill.x0 - 8);
+    }
+
     const int16_t nameX = static_cast<int16_t>(tPill.x1 + 12);
-    c.drawTextClipped(nameX, static_cast<int16_t>(rr.y0 + (rr.height() - font) / 2), static_cast<int16_t>(etaX - nameX - 8), oi.name.c_str(), font, oi.done ? pal.textMuted : pal.text, oi.active);
+    c.drawTextClipped(nameX, static_cast<int16_t>(rr.y0 + (rr.height() - font) / 2), static_cast<int16_t>(nameEnd - nameX), oi.name.c_str(), font, oi.done ? pal.textMuted : pal.text, oi.active);
   }
 }
 
@@ -1358,7 +1447,7 @@ void drawJogMode(const Canvas& c,
     c.drawTextCentered({stBox.x0, static_cast<int16_t>(stBox.y0 + 4), stBox.x1, static_cast<int16_t>(stBox.cy() + 2)},
                        lockTxt.c_str(), z1_layout::scaleFontPx(14, c.w, c.h), pal.amber, true);
     c.drawTextCentered({stBox.x0, static_cast<int16_t>(stBox.cy() + 2), stBox.x1, static_cast<int16_t>(stBox.y1 - 4)},
-                       "IDLE REQUIRED TO JOG", z1_layout::scaleFontPx(11, c.w, c.h), pal.textMuted, false);
+                       "IDLE OR HOLD TO JOG", z1_layout::scaleFontPx(11, c.w, c.h), pal.textMuted, false);
   } else if (idleOk && st.state == "Run") {
     c.fillRoundRect(stBox, 8, pal.panel);
     c.drawRect(stBox, pal.accent, 2);
@@ -1367,10 +1456,12 @@ void drawJogMode(const Canvas& c,
     c.drawTextCentered({stBox.x0, static_cast<int16_t>(stBox.cy() + 2), stBox.x1, static_cast<int16_t>(stBox.y1 - 4)},
                        "JOG ACTIVE", z1_layout::scaleFontPx(11, c.w, c.h), pal.textMuted, false);
   } else {
+    const bool jogPaused = isStatePaused(st);
     c.fillRoundRect(stBox, 8, pal.panel);
-    c.drawRect(stBox, pal.border, 1);
+    c.drawRect(stBox, jogPaused ? pal.amber : pal.border, jogPaused ? 2 : 1);
     c.drawTextCentered({stBox.x0, static_cast<int16_t>(stBox.y0 + 4), stBox.x1, static_cast<int16_t>(stBox.cy() + 2)},
-                       "JOG READY", z1_layout::scaleFontPx(15, c.w, c.h), pal.emerald, true);
+                       jogPaused ? "JOG (PAUSED)" : "JOG READY", z1_layout::scaleFontPx(15, c.w, c.h),
+                       jogPaused ? pal.amber : pal.emerald, true);
     std::snprintf(buf, sizeof(buf), "TAP AXIS FOR GOTO");
     c.drawTextCentered({stBox.x0, static_cast<int16_t>(stBox.cy() + 2), stBox.x1, static_cast<int16_t>(stBox.y1 - 4)},
                        buf, z1_layout::scaleFontPx(11, c.w, c.h), pal.textMuted, false);
@@ -1538,6 +1629,49 @@ void drawJogMode(const Canvas& c,
   }
 }
 
+void drawQuickMoveOverlay(const Canvas& c,
+                          const ThemePalette& pal,
+                          const z1_client::MonitorState& st,
+                          const UiContext& ctx,
+                          uint32_t nowMs) {
+  const bool idleOk = isCncIdleForJog(st, ctx, nowMs);
+  const auto modal = z1_layout::scaleRect(kQuickMoveModal, c.w, c.h);
+  c.fillRoundRect({static_cast<int16_t>(modal.x0 - 4), static_cast<int16_t>(modal.y0 - 4),
+                   static_cast<int16_t>(modal.x1 + 4), static_cast<int16_t>(modal.y1 + 4)},
+                  14, pal.bg);
+  c.fillRoundRect(modal, 12, pal.panel);
+  c.drawRect(modal, pal.amber, 2);
+
+  c.drawText(static_cast<int16_t>(modal.x0 + z1_layout::scaleX(18, c.w)),
+             static_cast<int16_t>(modal.y0 + z1_layout::scaleY(16, c.h)),
+             "QUICK MOVE", z1_layout::scaleFontPx(19, c.w, c.h), pal.amber, true);
+  c.drawText(static_cast<int16_t>(modal.x0 + z1_layout::scaleX(18, c.w)),
+             static_cast<int16_t>(modal.y0 + z1_layout::scaleY(42, c.h)),
+             "LIFTS Z TO CLEARANCE FIRST",
+             z1_layout::scaleFontPx(12, c.w, c.h), pal.textMuted, false);
+
+  const auto closeR = z1_layout::scaleRect(kQuickMoveCloseBtn, c.w, c.h);
+  c.fillRoundRect(closeR, 7, pal.slate);
+  c.drawTextCentered(closeR, "X", z1_layout::scaleFontPx(18, c.w, c.h), pal.pillTextLight, true);
+
+  const int16_t mainF = z1_layout::scaleFontPx(19, c.w, c.h);
+  const int16_t subF = z1_layout::scaleFontPx(12, c.w, c.h);
+  for (int i = 0; i < 4; ++i) {
+    const auto br = z1_layout::scaleRect(quickMoveBtnRect(i), c.w, c.h);
+    c.fillRoundRect(br, 10, pal.btnBg);
+    c.drawRect(br, idleOk ? pal.amber : pal.border, idleOk ? 2 : 1);
+    c.drawTextCentered({br.x0, static_cast<int16_t>(br.y0 + 10), br.x1, static_cast<int16_t>(br.cy() + 6)},
+                       kQuickMovePresets[i].label, mainF, idleOk ? pal.text : pal.textMuted, true);
+    c.drawTextCentered({br.x0, static_cast<int16_t>(br.cy() + 6), br.x1, static_cast<int16_t>(br.y1 - 8)},
+                       kQuickMovePresets[i].sublabel, subF, idleOk ? pal.amber : pal.textMuted, false);
+  }
+
+  const auto cancelR = z1_layout::scaleRect(kQuickMoveCancelBtn, c.w, c.h);
+  c.fillRoundRect(cancelR, 8, pal.panelAlt);
+  c.drawRect(cancelR, pal.border, 1);
+  c.drawTextCentered(cancelR, "CANCEL", z1_layout::scaleFontPx(15, c.w, c.h), pal.text, true);
+}
+
 void drawControlTab(const Canvas& c,
                     const ThemePalette& pal,
                     const z1_client::MonitorState& st,
@@ -1564,25 +1698,58 @@ void drawControlTab(const Canvas& c,
   const int16_t leftInnerW = static_cast<int16_t>(leftPanel.width() - 36);
   char buf[64];
   std::snprintf(buf, sizeof(buf), "X %+8.3f", st.wx);
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 54), leftInnerW, buf, droFont, axisXCol, true, true);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 48), leftInnerW, buf, droFont, axisXCol, true, true);
   std::snprintf(buf, sizeof(buf), "Y %+8.3f", st.wy);
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 112), leftInnerW, buf, droFont, axisYCol, true, true);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 100), leftInnerW, buf, droFont, axisYCol, true, true);
   std::snprintf(buf, sizeof(buf), "Z %+8.3f", st.wz);
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 170), leftInnerW, buf, droFont, axisZCol, true, true);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 152), leftInnerW, buf, droFont, axisZCol, true, true);
 
-  c.fillRect(static_cast<int16_t>(leftPanel.x0 + 16), static_cast<int16_t>(leftPanel.y0 + 228), static_cast<int16_t>(leftPanel.x1 - 16), static_cast<int16_t>(leftPanel.y0 + 229), pal.border);
+  c.fillRect(static_cast<int16_t>(leftPanel.x0 + 16), static_cast<int16_t>(leftPanel.y0 + 204), static_cast<int16_t>(leftPanel.x1 - 16), static_cast<int16_t>(leftPanel.y0 + 205), pal.border);
 
-  const int16_t statFont = z1_layout::scaleFontPx(18, c.w, c.h);
+  const int16_t statFont = z1_layout::scaleFontPx(17, c.w, c.h);
   std::snprintf(buf, sizeof(buf), "FEED     %d mm/min", st.feedMmMin);
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 246), leftInnerW, buf, statFont, pal.text, true);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 216), leftInnerW, buf, statFont, pal.text, true);
   std::snprintf(buf, sizeof(buf), "SPINDLE  %d RPM", st.rpm);
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 282), leftInnerW, buf, statFont, pal.text, true);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 244), leftInnerW, buf, statFont, pal.text, true);
   if (st.activeTool > 0 && !st.activeToolName.isEmpty()) {
     std::snprintf(buf, sizeof(buf), "TOOL     T%d %s", st.activeTool, st.activeToolName.c_str());
   } else {
     std::snprintf(buf, sizeof(buf), "TOOL     T%d", st.activeTool);
   }
-  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 318), leftInnerW, buf, statFont, pal.textMuted, false);
+  c.drawTextClipped(static_cast<int16_t>(leftPanel.x0 + 18), static_cast<int16_t>(leftPanel.y0 + 272), leftInnerW, buf, statFont, pal.textMuted, false);
+
+  const bool canQuickMove = isCncIdleForJog(st, ctx, nowMs);
+  const auto qmBtnR = z1_layout::scaleRect(kCtrlQuickMoveBtn, c.w, c.h);
+  c.fillRoundRect(qmBtnR, 8, canQuickMove ? pal.tabActiveBg : pal.panelAlt);
+  c.drawRect(qmBtnR, canQuickMove ? pal.amber : pal.border, canQuickMove ? 2 : 1);
+  if (canQuickMove) {
+    c.drawTextCentered(qmBtnR, "QUICK MOVE", z1_layout::scaleFontPx(18, c.w, c.h), pal.amber, true);
+  } else {
+    const char* qmReason = (!st.online || !st.machineConnected)
+                               ? "OFFLINE"
+                               : (st.state.equalsIgnoreCase("Alarm")
+                                      ? "UNLOCK FIRST"
+                                      : (st.rpm >= 10 ? "SPINDLE ON" : "IDLE / HOLD ONLY"));
+    c.drawTextCentered({qmBtnR.x0, static_cast<int16_t>(qmBtnR.y0 + 4), qmBtnR.x1, static_cast<int16_t>(qmBtnR.cy() + 2)},
+                       "QUICK MOVE", z1_layout::scaleFontPx(15, c.w, c.h), pal.textMuted, true);
+    c.drawTextCentered({qmBtnR.x0, static_cast<int16_t>(qmBtnR.cy() + 2), qmBtnR.x1, static_cast<int16_t>(qmBtnR.y1 - 4)},
+                       qmReason, z1_layout::scaleFontPx(11, c.w, c.h), pal.textMuted, false);
+  }
+
+  // Pause After Current Op toggle button next to Quick Move
+  const bool spArmed = st.spCur;
+  const bool spCan = st.spCurOk || spArmed;
+  const auto spBtnR = z1_layout::scaleRect(kCtrlPauseAfterOpBtn, c.w, c.h);
+  const uint16_t spBg = spArmed ? pal.amber : (spCan ? pal.tabActiveBg : pal.panelAlt);
+  const uint16_t spBdr = spArmed ? pal.amber : (spCan ? pal.amber : pal.border);
+  const uint16_t spFg = spArmed ? pal.pillTextDark : (spCan ? pal.amber : pal.textMuted);
+  c.fillRoundRect(spBtnR, 8, spBg);
+  c.drawRect(spBtnR, spBdr, (spArmed || spCan) ? 2 : 1);
+  c.drawTextCentered({spBtnR.x0, static_cast<int16_t>(spBtnR.y0 + 4), spBtnR.x1, static_cast<int16_t>(spBtnR.cy() + 2)},
+                     spArmed ? "PAUSE ARMED" : "PAUSE OP", z1_layout::scaleFontPx(15, c.w, c.h), spFg, true);
+  c.drawTextCentered({spBtnR.x0, static_cast<int16_t>(spBtnR.cy() + 2), spBtnR.x1, static_cast<int16_t>(spBtnR.y1 - 4)},
+                     spArmed ? "TAP TO CLEAR" : (spCan ? "AFTER OP END" : "UNAVAILABLE"),
+                     z1_layout::scaleFontPx(11, c.w, c.h), spFg, false);
 
   // Right panel: Dynamically rendered from z1_layout::kControlButtons
   const auto rightPanel = z1_layout::scaleRect(z1_layout::kControlRightPanelRect, c.w, c.h);
@@ -1591,7 +1758,7 @@ void drawControlTab(const Canvas& c,
 
   c.drawText(static_cast<int16_t>(rightPanel.x0 + 16), static_cast<int16_t>(rightPanel.y0 + 14), "CNC CONTROLS", hdrFont, pal.textMuted, true);
 
-  const bool isPaused = (st.tcWait || st.state == "Hold" || st.state == "Pause" || st.state == "Tool");
+  const bool isPaused = isStatePaused(st);
   const int16_t btnFont = z1_layout::scaleFontPx(18, c.w, c.h);
   const int16_t subFont = z1_layout::scaleFontPx(14, c.w, c.h);
 
@@ -1689,6 +1856,10 @@ void drawControlTab(const Canvas& c,
     c.fillRoundRect(toastRect, 8, ctx.toastOk ? pal.emerald : pal.crimson);
     c.drawTextCentered(toastRect, ctx.toastText.c_str(), z1_layout::scaleFontPx(18, c.w, c.h), pal.pillTextLight, true);
   }
+
+  if (ctx.quickMoveOpen) {
+    drawQuickMoveOverlay(c, pal, st, ctx, nowMs);
+  }
 }
 
 void drawRefreshIcon(const Canvas& c, z1_layout::Rect r, uint16_t fg, uint16_t /*bg*/) {
@@ -1734,6 +1905,7 @@ void drawRefreshIcon(const Canvas& c, z1_layout::Rect r, uint16_t fg, uint16_t /
 
 void drawSettingsDropdown(const Canvas& c,
                           const ThemePalette& pal,
+                          const z1_client::MonitorState& st,
                           const config_store::AppConfig& cfg) {
   const auto modal = z1_layout::scaleRect(kSetModalRect, c.w, c.h);
   c.fillRoundRect(modal, 12, pal.panel);
@@ -1744,8 +1916,15 @@ void drawSettingsDropdown(const Canvas& c,
   const int16_t optFont = z1_layout::scaleFontPx(15, c.w, c.h);
   const int16_t hintFont = z1_layout::scaleFontPx(11, c.w, c.h);
 
+  char hdrTxt[48];
+  if (st.fwMismatch && !st.expectedFwVersion.isEmpty()) {
+    std::snprintf(hdrTxt, sizeof(hdrTxt), "FW UPDATE: v%s -> v%s",
+                  z1_client::kFirmwareVersion, st.expectedFwVersion.c_str());
+  } else {
+    std::snprintf(hdrTxt, sizeof(hdrTxt), "QUICK SETTINGS  (v%s)", z1_client::kFirmwareVersion);
+  }
   c.drawTextCentered({modal.x0, static_cast<int16_t>(modal.y0 + 8), modal.x1, static_cast<int16_t>(modal.y0 + 38)},
-                     "QUICK SETTINGS", titleFont, pal.accent, true);
+                     hdrTxt, titleFont, st.fwMismatch ? pal.amber : pal.accent, true);
 
   auto drawRowLabel = [&](int16_t lx, int16_t ly0, int16_t ly1, const char* title, const char* hint = nullptr) {
     const int16_t sx = z1_layout::scaleX(lx, c.w);
@@ -1936,7 +2115,7 @@ void render(uint16_t* fb,
   }
 
   if (ctx.settingsOpen) {
-    drawSettingsDropdown(c, pal, cfg);
+    drawSettingsDropdown(c, pal, st, cfg);
   }
 }
 
@@ -2287,6 +2466,35 @@ UiAction handleTouch(const display_hw::TouchEvent& ev,
       return act;
     }
 
+    if (!ctx.jogMode && ctx.quickMoveOpen) {
+      const auto modalR = z1_layout::scaleRect(kQuickMoveModal, w, h);
+      if (!modalR.contains(ev.x, ev.y, 0) ||
+          z1_layout::scaleRect(kQuickMoveCloseBtn, w, h).contains(ev.x, ev.y, 6) ||
+          z1_layout::scaleRect(kQuickMoveCancelBtn, w, h).contains(ev.x, ev.y, 4)) {
+        ctx.quickMoveOpen = false;
+        act.type = UiActionType::RedrawOnly;
+        return act;
+      }
+      for (int i = 0; i < 4; ++i) {
+        if (z1_layout::scaleRect(quickMoveBtnRect(i), w, h).contains(ev.x, ev.y, 4)) {
+          ctx.quickMoveOpen = false;
+          if (!isCncIdleForJog(st, ctx, nowMs)) {
+            ctx.toastText = "IDLE OR HOLD TO MOVE";
+            ctx.toastOk = false;
+            ctx.toastUntilMs = nowMs + 1600;
+            act.type = UiActionType::RedrawOnly;
+            return act;
+          }
+          ctx.lastManualJogMs = nowMs;
+          act.type = UiActionType::QuickMove;
+          act.quickMoveTarget = kQuickMovePresets[i].target;
+          act.quickMoveLabel = kQuickMovePresets[i].label;
+          return act;
+        }
+      }
+      return act;
+    }
+
     if (ctx.jogMode) {
       // Back to Job Control Mode
       if (z1_layout::scaleRect(kJogBackBtn, w, h).contains(ev.x, ev.y, 4)) {
@@ -2359,11 +2567,43 @@ UiAction handleTouch(const display_hw::TouchEvent& ev,
       return act;
     }
 
+    // Top-level Control tab Quick Move button (2-tap safety: Quick Move -> destination)
+    if (z1_layout::scaleRect(kCtrlQuickMoveBtn, w, h).contains(ev.x, ev.y, 4)) {
+      if (!isCncIdleForJog(st, ctx, nowMs)) {
+        ctx.toastText = "IDLE OR HOLD TO MOVE";
+        ctx.toastOk = false;
+        ctx.toastUntilMs = nowMs + 1600;
+      } else {
+        ctx.abortArmed = false;
+        ctx.abortHoldPct = 0;
+        ctx.quickMoveOpen = true;
+      }
+      act.type = UiActionType::RedrawOnly;
+      return act;
+    }
+    if (z1_layout::scaleRect(kCtrlPauseAfterOpBtn, w, h).contains(ev.x, ev.y, 4)) {
+      ctx.abortArmed = false;
+      if (!st.spCurOk && !st.spCur) {
+        ctx.toastText = "Pause After Op unavailable";
+        ctx.toastOk = false;
+        ctx.toastUntilMs = nowMs + 1800;
+        act.type = UiActionType::RedrawOnly;
+        return act;
+      }
+      ctx.activeBtnId = "pause_after_op";
+      ctx.activeBtnUntilMs = nowMs + 260;
+      act.type = UiActionType::MachineAction;
+      act.buttonId = "pause_after_op";
+      act.apiAction = "toggle_pause_after_current";
+      return act;
+    }
+
     const auto* btn = z1_layout::hitTestControlButton(ev.x, ev.y, w, h, 4);
     if (btn != nullptr) {
       if (btn->actionId == z1_layout::ControlActionId::JogMode) {
         ctx.jogMode = true;
         ctx.keypadOpen = false;
+        ctx.quickMoveOpen = false;
         ctx.abortArmed = false;
         ctx.abortHoldPct = 0;
         act.type = UiActionType::RedrawOnly;
@@ -2404,7 +2644,7 @@ UiAction handleTouch(const display_hw::TouchEvent& ev,
       act.type = UiActionType::MachineAction;
       act.buttonId = btn->id;
       if (btn->actionId == z1_layout::ControlActionId::HoldResume) {
-        const bool isPaused = (st.tcWait || st.state == "Hold" || st.state == "Pause" || st.state == "Tool");
+        const bool isPaused = isStatePaused(st);
         act.apiAction = isPaused ? "resume" : "suspend";
       } else {
         act.apiAction = btn->apiAction;
@@ -2434,7 +2674,7 @@ UiAction tickHoldGestures(const display_hw::TouchHoldState& hold,
   dirtyOut = false;
 
   // 1. Live 3-Zone XY Joystick & Z-Axis Lever tracking inside Jog Mode
-  if (!portal.active && !ctx.settingsOpen && ctx.activeTab == 6 && ctx.jogMode && !ctx.keypadOpen) {
+  if (!portal.active && !ctx.settingsOpen && ctx.activeTab == 6 && ctx.jogMode && !ctx.keypadOpen && !ctx.quickMoveOpen) {
     if (!hold.down) {
       if (ctx.xyJoyActive || ctx.zLeverActive) {
         ctx.xyJoyActive = false;
@@ -2603,7 +2843,7 @@ UiAction tickHoldGestures(const display_hw::TouchHoldState& hold,
     }
   }
 
-  if (portal.active || ctx.settingsOpen || ctx.activeTab != 6 || ctx.jogMode || !cfg.abortHoldMode) {
+  if (portal.active || ctx.settingsOpen || ctx.activeTab != 6 || ctx.jogMode || ctx.quickMoveOpen || !cfg.abortHoldMode) {
     if (ctx.abortHoldPct != 0) {
       ctx.abortHoldPct = 0;
       dirtyOut = true;

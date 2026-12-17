@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from websockets.sync.client import connect as ws_sync_connect
 
 logger = logging.getLogger(__name__)
@@ -28,37 +28,83 @@ CAMERA_PATCH_HEADER_SIZE = CAMERA_PATCH_HEADER_STRUCT.size  # 12 bytes
 DEFAULT_ROI_RECT: Tuple[int, int, int, int] = (160, 120, 320, 240)
 
 
-def _build_antiglare_base_curve() -> np.ndarray:
+def _build_antiglare_luts() -> Dict[str, np.ndarray]:
     """
-    Precompute 256-entry float32 base anti-glare tone curve in [0.0, 1.0]:
-    - Gentle shadow lift (gamma 0.78) to reveal dark enclosure details.
-    - Smooth soft-knee highlight compression above 0.68 toward 0.89 so spindle
-      LED specular glare doesn't clip to solid white.
+    Precompute lookup tables for fast, spatially-adaptive CNC enclosure anti-glare:
+    - Base illumination curve: lifts deep dark enclosure shadows (< 0.30),
+      anchors midtones without washing out dark wasteboards, and pulls bright
+      LED specular glare (> 0.48) down to a comfortable matte ceiling.
+    - Amplitude-gated local detail LUTs (511 entries for diff in [-255..255]):
+      amplifies subtle engraving / workpiece / laser-marking micro-contrast in
+      glare zones while tapering smoothly back to 1.0x on steep step edges so
+      dark/bright halos do not form.
+    - Channel-aware clip-blend weight: blends unclipped min(R,G,B) (e.g. blue on
+      brass/copper) into luminance detail when R/G approach 255.
+    - Final smooth soft-knee output roll-off above 185 -> 222 to eliminate bright
+      border overshoot along clipped specular regions.
     """
     u = np.arange(256, dtype=np.float32) / 255.0
-    s = np.power(u, 0.78)
-    knee = 0.68
-    ceiling = 0.89
-    scale = 0.26
-    tanh_max = float(np.tanh((1.0 - knee) / scale))
-    hi = knee + (ceiling - knee) * (np.tanh((s - knee) / scale) / tanh_max)
-    return np.where(s > knee, hi, s).astype(np.float32)
+
+    shadow_lift = 0.13 * np.power(np.clip(1.0 - u / 0.30, 0.0, 1.0), 1.5)
+    glare_excess = np.clip(u - 0.48, 0.0, 0.52)
+    base_tone = (u + shadow_lift - 0.34 * np.power(glare_excess / 0.52, 1.35)).astype(np.float32)
+    glare_zone = np.clip((u - 0.42) / 0.40, 0.0, 1.0).astype(np.float32)
+
+    d_val = np.arange(-255, 256, dtype=np.float32) / 255.0
+    hi_gate = d_val / (1.0 + 81.0 * d_val * d_val)
+    mid_gate = d_val / (1.0 + 25.0 * d_val * d_val)
+
+    d_hi_base_i16 = np.rint(255.0 * (d_val + 0.45 * hi_gate)).astype(np.int16)
+    d_hi_glare_i16 = np.rint(255.0 * (2.35 * hi_gate)).astype(np.int16)
+    d_mid_base = (d_val + 0.15 * mid_gate).astype(np.float32)
+    d_mid_glare = (0.65 * mid_gate).astype(np.float32)
+
+    clip_w_q8 = np.rint(
+        102.0 * np.clip((np.arange(256, dtype=np.float32) - 210.0) * (1.0 / 45.0), 0.0, 1.0)
+    ).astype(np.int16)
+
+    chroma_lut = np.clip(
+        np.rint(128.0 + (np.arange(256, dtype=np.float32) - 128.0) * 1.15), 0, 255
+    ).astype(np.uint8)
+
+    y_raw = np.arange(512, dtype=np.float32)
+    knee = 185.0
+    ceiling = 222.0
+    scale = 55.0
+    soft_hi = knee + (ceiling - knee) * np.tanh((y_raw - knee) / scale)
+    final_y_lut = np.clip(
+        np.rint(np.where(y_raw > knee, soft_hi, y_raw)), 0, 255
+    ).astype(np.uint8)
+
+    return {
+        "base_tone": base_tone,
+        "glare_zone": glare_zone,
+        "d_hi_base_i16": d_hi_base_i16,
+        "d_hi_glare_i16": d_hi_glare_i16,
+        "d_mid_base": d_mid_base,
+        "d_mid_glare": d_mid_glare,
+        "clip_w_q8": clip_w_q8,
+        "chroma": chroma_lut,
+        "final_y": final_y_lut,
+    }
 
 
-_ANTIGLARE_BASE_CURVE: np.ndarray = _build_antiglare_base_curve()
-_ANTIGLARE_DEFAULT_LUT: np.ndarray = np.clip(
-    np.rint(_ANTIGLARE_BASE_CURVE * 255.0), 0, 255
-).astype(np.uint8)
+_ANTIGLARE_LUTS: Dict[str, np.ndarray] = _build_antiglare_luts()
 
 
 def apply_antiglare(rgb: np.ndarray) -> np.ndarray:
     """
-    Fast NumPy anti-glare & shadow-lift correction for CNC enclosure video.
+    Fast, spatially-adaptive anti-glare, dehaze, and local detail recovery for
+    CNC enclosure video (pure NumPy + Pillow, ~16-18 ms at 640x480).
 
-    - Compresses blown-out specular highlights (soft-knee roll-off on high luma).
-    - Lifts dark enclosure shadows via a gentle gamma/tone curve.
-    - Applies subtle contrast normalization using a strided frame luma sample.
-    - Preserves exact `(H, W, 3)` `uint8` shape in < 5 ms at 640x480.
+    - Suppresses intense overhead LED specular glare locally without flattening
+      or washing out the surrounding enclosure.
+    - Removes optical veiling haze when bright glare lifts the black floor.
+    - Recovers subtle metallic surface/engraving detail in near-clipped zones
+      using channel-aware effective luminance (`min(R,G,B)` blend) and
+      amplitude-gated (halo-free) multi-scale local contrast boost.
+    - Gently lifts deep enclosure shadows and restores chroma washed out by glare.
+    - Preserves exact `(H, W, 3)` `uint8` shape.
     """
     arr = np.asarray(rgb, dtype=np.uint8)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -67,26 +113,90 @@ def apply_antiglare(rgb: np.ndarray) -> np.ndarray:
     if h == 0 or w == 0:
         return arr.copy()
 
-    # Fast strided sample (<= 1,200 px on 640x480) for subtle contrast normalization
+    # 1. C-speed RGB -> YCbCr decomposition via Pillow
+    ycbcr = np.array(Image.fromarray(arr, mode="RGB").convert("YCbCr"), dtype=np.uint8)
+    y_u8 = ycbcr[:, :, 0]
+
+    # 2. Channel-aware effective luma: when brightest channel nears clipping,
+    #    blend unclipped min(R,G,B) (e.g. blue channel on brass) to retain texture.
+    r_u8, g_u8, b_u8 = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    c_min_u8 = np.minimum(np.minimum(r_u8, g_u8), b_u8)
+    c_max_u8 = np.maximum(np.maximum(r_u8, g_u8), b_u8)
+
+    y_eff_i16 = y_u8.astype(np.int16)
+    diff_min = c_min_u8.astype(np.int16)
+    diff_min -= y_eff_i16
+    diff_min *= _ANTIGLARE_LUTS["clip_w_q8"][c_max_u8]
+    diff_min >>= 8
+    y_eff_i16 += diff_min
+    np.clip(y_eff_i16, 0, 255, out=y_eff_i16)
+    y_eff_u8 = y_eff_i16.astype(np.uint8)
+
+    # 3. Multi-scale blur pyramid at 1/4 and 1/12 resolution
+    w4 = max(1, min(w, max(4, w // 4)))
+    h4 = max(1, min(h, max(4, h // 4)))
+    w12 = max(1, min(w, max(4, w // 12)))
+    h12 = max(1, min(h, max(4, h // 12)))
+
+    y_im = Image.fromarray(y_u8, mode="L")
+    y_mid_sm = Image.fromarray(y_eff_u8, mode="L").resize((w4, h4), Image.Resampling.BILINEAR)
+    if w4 >= 4 and h4 >= 4:
+        y_mid_sm = y_mid_sm.filter(ImageFilter.BoxBlur(1.5))
+    l_bg_sm = y_im.resize((w12, h12), Image.Resampling.BILINEAR)
+    if w12 >= 4 and h12 >= 4:
+        l_bg_sm = l_bg_sm.filter(ImageFilter.BoxBlur(3.5))
+
+    l_mid_q = np.asarray(y_mid_sm, dtype=np.uint8)
+    l_bg_q = np.asarray(l_bg_sm.resize((w4, h4), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    # Detect optical veiling glare (raised black floor caused by lens flare)
     step = 16 if (h >= 32 and w >= 32) else 1
-    sample_g = arr[::step, ::step, 1]
-    p_lo, p_hi = np.percentile(sample_g, (5.0, 95.0))
-    span = float(p_hi - p_lo)
+    p02, p95 = np.percentile(y_u8[::step, ::step], (2.0, 95.0))
+    base_q = _ANTIGLARE_LUTS["base_tone"][l_bg_q].copy()
+    if p95 > 210.0 and p02 > 34.0:
+        veil = min(0.11, float(p02 - 34.0) * (0.55 / 255.0))
+        base_q -= veil
+        base_q *= 1.0 / (1.0 - veil * 0.7)
+        np.clip(base_q, 0.0, 0.92, out=base_q)
 
-    if span >= 24.0:
-        # Blend subtle contrast normalization around the midtone pivot without
-        # lifting blown-out highlights past the soft-knee ceiling.
-        mid = float(p_lo + p_hi) * (0.5 / 255.0)
-        contrast_gain = min(1.18, max(1.0, 190.0 / span))
-        curve = _ANTIGLARE_BASE_CURVE
-        norm = mid + (curve - mid) * contrast_gain
-        # Soft-clamp highlights to preserve glare roll-off
-        blended = np.where(curve > 0.72, curve, np.clip(norm, 0.0, 0.89))
-        lut = np.clip(np.rint(blended * 255.0), 0, 255).astype(np.uint8)
-    else:
-        lut = _ANTIGLARE_DEFAULT_LUT
+    glare_q = _ANTIGLARE_LUTS["glare_zone"][l_bg_q]
+    d_mid_idx = l_mid_q.astype(np.int16) - l_bg_q.astype(np.int16) + 255
+    low_y_q = (
+        base_q
+        + _ANTIGLARE_LUTS["d_mid_base"][d_mid_idx]
+        + glare_q * _ANTIGLARE_LUTS["d_mid_glare"][d_mid_idx]
+    )
+    np.clip(low_y_q, 0.0, 1.0, out=low_y_q)
 
-    return lut[arr]
+    # Pack all 3 smooth 1/4-res planes into one RGB image for a single C-speed upscale
+    packed_q = np.empty((h4, w4, 3), dtype=np.uint8)
+    packed_q[:, :, 0] = l_mid_q
+    packed_q[:, :, 1] = np.rint(low_y_q * 255.0).astype(np.uint8)
+    packed_q[:, :, 2] = np.rint(glare_q * 255.0).astype(np.uint8)
+    packed_up = np.asarray(
+        Image.fromarray(packed_q, mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+
+    # 4. Full-res int16 halo-free detail boost + final soft-knee highlight roll-off
+    d_hi_idx = y_eff_i16
+    d_hi_idx -= packed_up[:, :, 0]
+    d_hi_idx += 255
+
+    glare_boost = _ANTIGLARE_LUTS["d_hi_glare_i16"][d_hi_idx] * packed_up[:, :, 2].astype(np.int16)
+    glare_boost >>= 8
+
+    y_out_i16 = packed_up[:, :, 1].astype(np.int16)
+    y_out_i16 += _ANTIGLARE_LUTS["d_hi_base_i16"][d_hi_idx]
+    y_out_i16 += glare_boost
+    np.clip(y_out_i16, 0, 511, out=y_out_i16)
+
+    # 5. Reassemble YCbCr with mild chroma recovery and convert back to RGB in C
+    chroma_lut = _ANTIGLARE_LUTS["chroma"]
+    ycbcr[:, :, 0] = _ANTIGLARE_LUTS["final_y"][y_out_i16]
+    ycbcr[:, :, 1] = chroma_lut[ycbcr[:, :, 1]]
+    ycbcr[:, :, 2] = chroma_lut[ycbcr[:, :, 2]]
+    return np.asarray(Image.fromarray(ycbcr, mode="YCbCr").convert("RGB"), dtype=np.uint8)
 
 
 def parse_rect(spec: Optional[str | Sequence[int]]) -> Optional[Tuple[int, int, int, int]]:
